@@ -1,5 +1,6 @@
--- LocalScriptrbx v0.1.0 -- client controller, no bundled game source.
-local VERSION = "0.1.0"
+-- LocalScriptrbx v0.1.1 -- client controller, no bundled game source.
+-- Legacy loader marker: LocalScriptrbx v0.1.0
+local VERSION = "0.1.1"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
@@ -22,7 +23,7 @@ end
 
 local Config = merge({
     Enabled = false,
-    Farming = {Enabled = true, Duration = 60, AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
+    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
     Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20},
     Selling = {Enabled = true, Duration = 30},
     Progression = {
@@ -33,7 +34,7 @@ local Config = merge({
     Decor = {Enabled = true, RequireBeforeNextLevel = false, PreferredIds = {}, Purchase = false},
     Movement = {Mode = "MoveTo", Timeout = 20, ArrivalDistance = 5, HeightTolerance = 10, Offset = 3},
     Timing = {RequestTimeout = 12, ReplicationTimeout = 8, ActionDelay = 0.5, CycleDelay = 1},
-    UI = {Enabled = true, X = 24, Y = 180},
+    UI = {Enabled = true, AutoCloseMenus = true, X = 24, Y = 180},
     Debug = false,
 }, env.Config)
 
@@ -63,6 +64,7 @@ bounded(Config.Timing.ReplicationTimeout, 1, 120, "Timing.ReplicationTimeout")
 bounded(Config.Timing.ActionDelay, 0.1, 30, "Timing.ActionDelay")
 bounded(Config.Timing.CycleDelay, 0.2, 60, "Timing.CycleDelay")
 assert(Config.Movement.Mode == "MoveTo" or Config.Movement.Mode == "Teleport", "Invalid Movement.Mode")
+assert(Config.Farming.AttackMode == "Remote" or Config.Farming.AttackMode == "Signal", "Invalid Farming.AttackMode")
 assert(Config.Decor.Purchase == false or type(Config.Decor.Purchase) == "function", "Decor.Purchase must be false or a function")
 
 local Players = game:GetService("Players")
@@ -91,22 +93,45 @@ local UpgradeCmds = module("Client/EventUpgradeCmds")
 local CurrencyCmds = module("Client/CurrencyCmds")
 local Signal = module("Signal")
 local Breakables = module("Client/BreakableCmds")
+local BreakableFrontend = module("Client/BreakableFrontend")
+local Tabs = module("Client/TabController")
 
 for _, track in ipairs(Config.Progression.UpgradeOrder) do
     assert(UpgradeTypes.ROWS[track], "Unknown upgrade track: " .. tostring(track))
 end
 
-local Controller = {Version = VERSION, Enabled = false, Pending = false, Destroyed = false, Status = "Готово", Config = Config}
+local Controller = {Version = VERSION, Enabled = false, Pending = false, Destroyed = false, Status = "Готово", Config = Config,
+    Stats = {Targets = 0, AttackAttempts = 0, DamageConfirmations = 0, CraftRequests = 0, CraftedBoxes = 0, CraftReason = "Крафт ещё не проверялся"}}
 env.LocalScriptrbx = Controller
 local epoch = 0
 local worker = false
-local gui, statusLabel, button
+local gui, statusLabel, detailLabel, button
 local connections = {}
 local activeHumanoid
+local recentTargets = {}
 local CANCEL = "__LocalScriptrbx_Cancelled__"
+local function closeMenusNow()
+    if not Config.UI.AutoCloseMenus then return end
+    local ok, why = pcall(function()
+        local current = Tabs.Get()
+        if type(current) == "string" and (current:find("MysteryStore", 1, true) or
+            (Controller.OpenedMachine and (current == "Merchant" or current == "InventorySelect"))) then
+            Tabs.CloseTab(true)
+        end
+    end)
+    if not ok then warn("[LocalScriptrbx] Не удалось закрыть меню: " .. tostring(why)) end
+end
+local function refreshDetails()
+    if detailLabel then
+        local s = Controller.Stats
+        detailLabel.Text = string.format("Цели: %d · атаки: %d · урон: %d\n%s",
+            s.Targets, s.AttackAttempts, s.DamageConfirmations, s.CraftReason)
+    end
+end
 local function status(message)
     Controller.Status = tostring(message)
     if statusLabel then statusLabel.Text = Controller.Status end
+    refreshDetails()
     if Config.Debug then print("[LocalScriptrbx] " .. Controller.Status) end
 end
 local function repaint()
@@ -118,12 +143,22 @@ end
 function Controller:Stop(reason)
     self.Enabled = false
     epoch = epoch + 1
+    closeMenusNow()
     if activeHumanoid and activeHumanoid.Parent then
         local root = activeHumanoid.Parent:FindFirstChild("HumanoidRootPart")
         if root then activeHumanoid:MoveTo(root.Position) end
     end
     if reason then status(reason) end
     repaint()
+end
+if Breakables.DamageDealt and type(Breakables.DamageDealt.Connect) == "function" then
+    connections[#connections + 1] = Breakables.DamageDealt:Connect(function(record, _, damage, fromPet, sourcePlayer)
+        local sentAt = type(record) == "table" and recentTargets[record.uid]
+        if Controller.Enabled and sourcePlayer == player and not fromPet and sentAt and os.clock() - sentAt <= 5
+            and type(damage) == "number" and damage > 0 then
+            Controller.Stats.DamageConfirmations = Controller.Stats.DamageConfirmations + 1
+        end
+    end)
 end
 local function check(token, plot)
     if Controller.Destroyed or not Controller.Enabled or token ~= epoch then error(CANCEL, 0) end
@@ -240,6 +275,7 @@ local function path(root, value)
 end
 local function moveTo(target, token, plot)
     check(token, plot)
+    closeMenusNow()
     local cf
     if typeof(target) == "CFrame" then cf = target
     else
@@ -279,7 +315,10 @@ local function machine(plot, name, token)
     assert(value, "Не найдена машина " .. name)
     moveTo(value:FindFirstChild("Pad", true) or value, token, plot)
     check(token, plot)
+    Controller.OpenedMachine = name
     Network.Fire("Machines: Mark Approached", name)
+    pause(0.2, token, plot)
+    closeMenusNow()
 end
 
 local function farm(plot, token)
@@ -303,9 +342,11 @@ local function farm(plot, token)
         return false
     end
     local deadline, nextScan, targets = os.clock() + Config.Farming.Duration, 0, {}
+    recentTargets = {}
     while os.clock() < deadline do
         check(token, plot)
         if os.clock() >= nextScan then
+            closeMenusNow()
             targets = {}
             local candidates = {}
             for _, className in ipairs({"Normal", "Chest"}) do
@@ -320,12 +361,19 @@ local function farm(plot, token)
             end
             for uid, target in pairs(candidates) do
                 local part = partOf(target)
-                local owner = target:GetAttribute("Owner")
+                local record = BreakableFrontend.Get(uid)
+                local owner = record and record.modifier and record.modifier.Owner or target:GetAttribute("Owner")
                 if part and target:GetAttribute("BreakableUID") == uid and inZone(part.Position)
+                    and record and (type(record.health) ~= "number" or record.health > 0)
                     and (owner == nil or owner == player.Name or owner == player.UserId) then
                     targets[#targets + 1] = target
                 end
             end
+            Controller.Stats.Targets = #targets
+            for uid, sentAt in pairs(recentTargets) do
+                if os.clock() - sentAt > 5 then recentTargets[uid] = nil end
+            end
+            status(#targets == 0 and "Фарм: в своей зоне цели не найдены" or "Фарм: поиск ближайшей цели")
             nextScan = os.clock() + Config.Farming.ScanInterval
         end
         local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
@@ -337,15 +385,36 @@ local function farm(plot, token)
                 if delta < distance then closest, distance = target, delta end
             end
         end
-        if closest then Signal.Fire("Shoot_Breakable", closest) end
+        if closest then
+            local uid = closest:GetAttribute("BreakableUID")
+            local record = BreakableFrontend.Get(uid)
+            local owner = record and record.modifier and record.modifier.Owner
+            if record and (type(record.health) ~= "number" or record.health > 0)
+                and (owner == nil or owner == player.Name or owner == player.UserId) then
+                check(token, plot)
+                recentTargets[uid] = os.clock()
+                if Config.Farming.AttackMode == "Remote" then
+                    Network.UnreliableFire("Breakables_PlayerDealDamage", uid)
+                else Signal.Fire("Shoot_Breakable", closest) end
+                Controller.Stats.AttackAttempts = Controller.Stats.AttackAttempts + 1
+            end
+        elseif #targets > 0 then
+            status("Фарм: цели есть, но вне дистанции " .. Config.Farming.MaxTargetDistance)
+        end
+        refreshDetails()
         pause(Config.Farming.AttackInterval, token, plot)
     end
+    closeMenusNow()
 end
 
 local function craft(plot, token)
-    if not Config.Crafting.Enabled then return end
+    if not Config.Crafting.Enabled then Controller.Stats.CraftReason = "Крафт выключен"; return end
     status("Крафт коробок")
-    local moved, calls = false, 0
+    local moved, calls, produced = false, 0, 0
+    local _, basicCount = boxes(1)
+    local basicReserve = Config.Crafting.ReserveByTier[1] or Config.Crafting.BasicReserve
+    Controller.Stats.CraftReason = string.format("Крафт: Basic %d, резерв %d", basicCount, math.ceil(basicReserve))
+    refreshDetails()
     for tier = 1, 4 do
         while calls < Config.Crafting.MaxRequestsPerCycle do
             check(token, plot)
@@ -369,17 +438,33 @@ local function craft(plot, token)
             else
                 local oldAmount = chosen.amount
                 local _, oldOutputTotal = boxes(tier + 1)
+                Controller.Stats.CraftReason = string.format("Крафт: тир %d → %d, получить %d", tier, tier + 1, output)
+                status(Controller.Stats.CraftReason)
                 local ok, why = invoke(plot, "BX_Merge", token, chosen.uid, output)
                 calls = calls + 1
-                if ok == false then status("Крафт отклонён: " .. tostring(why)); break end
+                Controller.Stats.CraftRequests = Controller.Stats.CraftRequests + 1
+                if ok == false then
+                    Controller.Stats.CraftReason = "Крафт отклонён: " .. tostring(why)
+                    status(Controller.Stats.CraftReason)
+                    closeMenusNow()
+                    return
+                end
                 confirmed(function()
                     local record = (inventory().Lootbox or {})[chosen.uid]
                     local _, outputTotal = boxes(tier + 1)
                     return amount(record) <= oldAmount - output * ratio and outputTotal >= oldOutputTotal + output
                 end, token, plot)
+                produced = produced + output
+                Controller.Stats.CraftedBoxes = Controller.Stats.CraftedBoxes + output
+                closeMenusNow()
             end
         end
     end
+    if calls == 0 then
+        Controller.Stats.CraftReason = string.format("Нет комплектов: Basic %d, резерв %d (или коробки заблокированы)", basicCount, math.ceil(basicReserve))
+    else Controller.Stats.CraftReason = string.format("Крафт подтверждён: %d коробок, %d запросов", produced, calls) end
+    status(Controller.Stats.CraftReason)
+    closeMenusNow()
 end
 local function sell(plot, token)
     if not Config.Selling.Enabled then return end
@@ -497,6 +582,7 @@ local function run(token)
                 return
             end
             status("Проверка прогресса")
+            closeMenusNow()
             progress(plot, token)
             check(token, plot)
             if Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
@@ -508,6 +594,7 @@ local function run(token)
             craft(plot, token)
             sell(plot, token)
             progress(plot, token)
+            closeMenusNow()
             pause(Config.Timing.CycleDelay, token, plot)
         end)
         if not ok then
@@ -536,7 +623,7 @@ function Controller:Destroy()
     self:Stop("Выгружено")
     self.Destroyed = true
     for _, connection in ipairs(connections) do connection:Disconnect() end
-    if gui then gui:Destroy(); gui = nil; statusLabel = nil; button = nil end
+    if gui then gui:Destroy(); gui = nil; statusLabel = nil; detailLabel = nil; button = nil end
 end
 
 if Config.UI.Enabled then
@@ -548,7 +635,7 @@ if Config.UI.Enabled then
     assert(parent, "PlayerGui unavailable")
     gui.Parent = parent
     local frame = Instance.new("Frame")
-    frame.Size = UDim2.fromOffset(300, 150)
+    frame.Size = UDim2.fromOffset(340, 205)
     frame.Position = UDim2.fromOffset(Config.UI.X, Config.UI.Y)
     frame.BackgroundColor3 = Color3.fromRGB(27, 30, 40)
     frame.Parent = gui
@@ -577,9 +664,18 @@ if Config.UI.Enabled then
     statusLabel.TextSize = 13
     statusLabel.TextWrapped = true
     statusLabel.Parent = frame
+    detailLabel = Instance.new("TextLabel")
+    detailLabel.Size = UDim2.new(1, -24, 0, 58)
+    detailLabel.Position = UDim2.fromOffset(12, 94)
+    detailLabel.BackgroundTransparency = 1
+    detailLabel.TextColor3 = Color3.fromRGB(160, 185, 210)
+    detailLabel.Font = Enum.Font.Gotham
+    detailLabel.TextSize = 12
+    detailLabel.TextWrapped = true
+    detailLabel.Parent = frame
     button = Instance.new("TextButton")
     button.Size = UDim2.new(1, -24, 0, 36)
-    button.Position = UDim2.fromOffset(12, 102)
+    button.Position = UDim2.fromOffset(12, 158)
     button.Font = Enum.Font.GothamBold
     button.TextSize = 15
     button.TextColor3 = Color3.new(1, 1, 1)

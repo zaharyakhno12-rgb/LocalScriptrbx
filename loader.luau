@@ -1,8 +1,9 @@
--- LocalScriptrbx v0.1.0: change these settings before running.
+-- LocalScriptrbx v0.1.1: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
+        AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
         Duration = 60, -- seconds in the farming area
         AttackInterval = 0.125, -- 8 attempts/sec; game applies its own limits
         ScanInterval = 1,
@@ -38,15 +39,15 @@ getgenv().Config = {
         Offset = 3,
     },
     Timing = {RequestTimeout = 12, ReplicationTimeout = 8, ActionDelay = 0.5, CycleDelay = 1},
-    UI = {Enabled = true, X = 24, Y = 180},
+    UI = {Enabled = true, AutoCloseMenus = true, X = 24, Y = 180},
     Debug = false,
 }
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau"
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.1"
 local ok, source = pcall(function() return game:HttpGet(url) end)
-assert(ok and type(source) == "string" and source:find("LocalScriptrbx v0.1.0", 1, true),
+assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))
 local run, compileError = loadstring(source)
 assert(run, compileError)
