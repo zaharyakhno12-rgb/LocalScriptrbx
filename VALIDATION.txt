@@ -1,0 +1,4 @@
+v0.1.0: 8 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+Syntax accepted for main, loader and standalone using the Lua-compatible subset.
+Not a Roblox/Luau engine integration test. Live gameplay verification is pending.
+Scenarios: Basic reserve; multiple stacks; changing UID; locked stacks; request timeout; stop with pending request; upgrade order and max-base stop; missing replication confirmation.

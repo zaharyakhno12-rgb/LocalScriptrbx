@@ -1,0 +1,74 @@
+ПРОЕКТ И КОНТЕКСТ ДЛЯ НОВОГО ЧАТА
+Дата: 2026-12-02. Язык общения: русский.
+Репозиторий: https://github.com/zaharyakhno12-rgb/LocalScriptrbx
+Пользователь разрешил писать и публиковать свои скрипты в этот репозиторий.
+Изменение видимости репозитория не разрешалось. При проверке он private и пустой.
+В Studio пользователь пока ничего не устанавливает. Только файлы и GitHub.
+
+Цель: первая версия автоматизации Mystery Store, донатная функция в проекте пользователя.
+Среда текущего тестирования поддерживает getgenv, loadstring, game:HttpGet.
+Нужны подробный конфиг сверху, загрузка основного кода снизу, UI кнопка Вкл/Выкл.
+Rules.txt не применять целиком: нужны современные task API, низкая нагрузка,
+программный UI, очистка. Хуки/UNC/обход обнаружения не нужны основному контроллеру.
+
+Исходный цикл: свой плот -> определить машины/зоны/прогресс -> фарм с атаками ->
+крафт всех доступных типов с резервом Basic -> стоять на продаже -> улучшения по кругу
+-> декор -> следующий этаж, до уровня 5. Уже купленное учитывать.
+Принятые временные настройки перечислены в README и loader; пользователь ещё их не тестировал.
+
+Рабочая папка текущего чата:
+C:/Users/SystemPoint/Documents/Codex/2026-12-02/z-x20
+Исходный плейс: place-20261201-182208-11930031-0.rbxl (20,364,026 байт).
+Плейс не изменялся. Source извлечены в work/extracted, manifest с Roblox-путями — work/manifest.json.
+Извлечено 49,056 скриптов/модулей. Это данные неполной клиентской копии.
+Не публиковать плейс или эти исходники в GitHub; публиковать только нашу реализацию.
+
+ПОДТВЕРЖДЕНО В ИГРЕ ПОЛЬЗОВАТЕЛЕМ:
+ReplicatedStorage.Network.Plots_Invoke — RemoteFunction.
+Крафт InvokeServer(plotId, "BX_Merge", uid, outputCount).
+Пример: 70, "BX_Merge", "28a19f978be64dc98f06a5a3838b837d", 17.
+70 — номер участка, 17 — получаемое количество.
+Read-only диагностика прочитала Save.Get().Inventory:
+Lootbox / MysteryStore Box 1 / тот же UID / 153 шт / Ratio 5.
+Другие тиры: Box 2 143 шт, Box 3 9 шт, Box 4 3 шт; у каждого свой UID.
+UID брать из актуального инвентаря перед каждым крафтом, не фиксировать.
+
+ПОДТВЕРЖДЕНО СТАТИЧЕСКИ:
+Base=require(ReplicatedStorage.Library.Client.MysteryStoreCmds).Feature("Base"); Base.Plot().
+Save=require(ReplicatedStorage.Library.Client.Save); Save.Get().Inventory.
+В Inventory[className][uid] поле id — тип предмета, _am or 1 — количество.
+Тип коробки: MysteryStore Box 1..5 = Basic/Rare/Epic/Legendary/Mythical.
+Util.MysteryStoreCombine.Ratio(tier): default5, флаг может менять рецепт, 0=нельзя.
+MAX_SETS1000 объявлен, его применение сервером не установлено.
+В восстановленном модуле есть ошибка JSON-проверки переменной, исходники могут быть повреждены.
+Client.EventUpgradeCmds.Purchase(id) -> Network.Invoke("EventUpgrades: Purchase", id).
+Реальные ID: MysteryStoreCoinYield, MysteryStoreBoxDrops, MysteryStorePadSpeed,
+MysteryStoreBoothSlots, MysteryStoreCustomerFlow. В ранних скринах были опечатки!
+Types.MysteryStore.Upgrades: ROWS, Id(track), MaxTier(track), Price(track,tier).
+Client.CurrencyCmds.Get("MysteryStoreCoins").
+GL_Ascend(nextLevel) для следующего этажа. Util.MysteryStoreButtons.CanBuy/ResolvedSpot.
+DP_Arrange(slotIndex, decorItemId) для размещения. plot:Save("Plinths") — string slot -> itemId.
+Types.MysteryStore.Decor.PlinthCount(level)=3+level; Marker(slot) — порядок {1,5,4,8,2,7,3,6}.
+Models: plot:GetModel(), Interactable/Machines/MysteryStoreCombineMachine/Pad,
+MysteryStoreUpgradeMachine, MysteryStoreDecorMerchant, StockPad, BreakArea/BREAK_ZONES.
+Base.ZoneLanding(plot) — CFrame зоны фарма.
+Network.Fire("Machines: Mark Approached", machineName) уведомляет о подходе, не крафтит.
+Signal.Fire("Shoot_Breakable", model) включает стандартный клиентский путь атаки;
+он отправляет Network.UnreliableFire("Breakables_PlayerDealDamage", model UID).
+
+НЕ ПОДТВЕРЖДЕНО:
+Аргументы покупки декора MB_Acquire. Обработчик и клиентский вызов BX_Merge отсутствуют
+в исходниках копии. Caller из перехвата указал WorldFX.Pads, но сам Pads содержит
+только площадки/эффекты. Больше не просить пользователя искать в нём BX_Merge.
+Не угадывать UID по моделям или слоты вместо UID.
+В новой версии тестировать движение, ферму, продажу, расходы и реальные ответы сервера.
+Покупку доната/проверку GamePass пользователь пока не предоставил.
+
+ПОЛУЧЕНИЕ ДОСТУПА К GITHUB:
+Плагин установлен, но его GitHub tools в этом чате отсутствуют.
+Git CLI без авторизации не читает private repo; штатный schannel тоже ошибается,
+для Git HTTP в этой среде работает -c http.sslBackend=openssl.
+Встроенный браузер Codex уже вошёл в GitHub под пользователем и видит private repo.
+Можно публиковать через стандартную страницу Upload files. Не получать токены из cookies.
+Raw URL private repo без токена не загрузится. Не делать repo public без явного согласия.
+standalone.luau предназначен для запуска без Raw-доступа; loader.luau — после настройки доступа.
