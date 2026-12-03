@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.6: change these settings before running.
+-- LocalScriptrbx v0.1.7: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -11,6 +11,8 @@ getgenv().Config = {
         AttackInterval = 0.125, -- base rate 8/sec; with multiplier20: target total160/sec
         ScanInterval = 0.5,
         MaxTargetDistance = 35,
+        AutoFarm = true, -- native Auto Farm only during the farm phase and inside your farm zone
+        AutoFarmRetrySeconds = 5, -- bounded retry if the game's Enable is declined
     },
     Crafting = {
         Enabled = true,
@@ -30,6 +32,7 @@ getgenv().Config = {
         BulkSaleEvery = 4, -- every fourth normal sale visit: offer Rare/Epic/Legendary; 3 also works, 0 disables
         BulkMinimum = 1, -- try to prepare at least this many of each tier2..4 before the periodic visit
         RecallRetrySeconds = 5, -- a box currently being purchased is left alone, then checked later
+        RecallConfirmationTimeout = 2, -- ambiguous accepted recalls are tracked without stopping or blindly resending
     },
     BigBuyers = {
         Enabled = true,
@@ -70,25 +73,26 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.6 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.7 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.6"
+local VERSION = "0.1.7"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
     local deadline = os.clock() + 30
-    while old.RestoringLocks or old.Pending do
+    while old.RestoringLocks or old.StoppingAutoFarm or old.Pending do
         assert(os.clock() < deadline, "Previous requests or sale-lock restoration are still pending. Copy the old controller report before reloading.")
         task.wait(0.1)
     end
     if old.UnresolvedCraft and type(old.RecheckCraft) == "function" then old:RecheckCraft() end
     if old.UnresolvedCraft then error("An earlier craft has not been reconciled. Use LocalScriptrbx:CopyReport() before reloading.") end
     old:Destroy()
-    while old.RestoringLocks do
+    while old.RestoringLocks or old.StoppingAutoFarm do
         assert(os.clock() < deadline, "Sale-lock restoration did not finish. Copy the old controller report before reloading.")
         task.wait(0.1)
     end
     assert(not old.RestorationError, "Sale-lock restoration failed: " .. tostring(old.RestorationError))
+    assert(not old.AutoFarmStopError, "Auto Farm shutdown failed: " .. tostring(old.AutoFarmStopError))
 end
 
 local function merge(base, override)
@@ -107,9 +111,9 @@ end
 local Config = merge({
     Enabled = false,
     Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 20,
-        MaxBurst = 16, AttackInterval = 0.125, ScanInterval = 0.5, MaxTargetDistance = 35},
+        MaxBurst = 16, AttackInterval = 0.125, ScanInterval = 0.5, MaxTargetDistance = 35, AutoFarm = true, AutoFarmRetrySeconds = 5},
     Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20, MythicalFromBaseLevel = 3},
-    Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true, BulkSaleEvery = 4, BulkMinimum = 1, RecallRetrySeconds = 5},
+    Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true, BulkSaleEvery = 4, BulkMinimum = 1, RecallRetrySeconds = 5, RecallConfirmationTimeout = 2},
     BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90, CustomerLifetime = 90, WaitForCustomer = false, PollInterval = 0.5},
     Progression = {
         Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4, UpgradeAtMaxLevel = true,
@@ -132,6 +136,7 @@ bounded(Config.Farming.SpeedMultiplier, 1, 20, "Farming.SpeedMultiplier")
 bounded(Config.Farming.MaxBurst, 1, 16, "Farming.MaxBurst")
 bounded(Config.Farming.ScanInterval, 0.2, 30, "Farming.ScanInterval")
 bounded(Config.Farming.MaxTargetDistance, 1, 200, "Farming.MaxTargetDistance")
+bounded(Config.Farming.AutoFarmRetrySeconds, 1, 60, "Farming.AutoFarmRetrySeconds")
 bounded(Config.Crafting.BasicReserve, 0, 1e12, "Crafting.BasicReserve")
 bounded(Config.Crafting.MaxPerRequest, 1, 1000, "Crafting.MaxPerRequest")
 bounded(Config.Crafting.MaxRequestsPerCycle, 1, 100, "Crafting.MaxRequestsPerCycle")
@@ -144,6 +149,7 @@ bounded(Config.BigBuyers.MaxWait, 1, 180, "BigBuyers.MaxWait")
 bounded(Config.BigBuyers.CustomerLifetime, 5, 180, "BigBuyers.CustomerLifetime")
 bounded(Config.BigBuyers.PollInterval, 0.2, 10, "BigBuyers.PollInterval")
 bounded(Config.Selling.RecallRetrySeconds, 1, 30, "Selling.RecallRetrySeconds")
+bounded(Config.Selling.RecallConfirmationTimeout, 0.2, 10, "Selling.RecallConfirmationTimeout")
 bounded(Config.Selling.Duration, 0, 3600, "Selling.Duration")
 bounded(Config.Selling.BulkSaleEvery, 0, 100, "Selling.BulkSaleEvery")
 assert(Config.Selling.BulkSaleEvery % 1 == 0, "Selling.BulkSaleEvery must be an integer")
@@ -221,6 +227,9 @@ local servingPriority = false
 local PRIORITY = "__LocalScriptrbx_Priority__"
 local lockChanges = {}
 local saleWindow, relockWindow
+local moveTo, leaveStockPad, disableNativeFarm, stopNativeFarm
+local autoFarmApi, nativeNextTry = nil, 0
+local farmArrival = false
 local recallRetries = setmetatable({}, {__mode = "k"})
 local orders = {}
 local CANCEL = "__LocalScriptrbx_Cancelled__"
@@ -272,7 +281,7 @@ function Controller:Stop(reason, source)
     end
     if reason then status(reason) end
     repaint()
-    if restoreLocks then restoreLocks() end
+    if stopNativeFarm then stopNativeFarm() elseif restoreLocks then restoreLocks() end
 end
 if Breakables.DamageDealt and type(Breakables.DamageDealt.Connect) == "function" then
     connections[#connections + 1] = Breakables.DamageDealt:Connect(function(record, _, damage, fromPet, sourcePlayer)
@@ -335,9 +344,74 @@ local function request(callback, token, plot)
     pause(servingPriority and math.min(0.1, Config.Timing.ActionDelay) or Config.Timing.ActionDelay, token, plot)
     return table.unpack(result, 2, result.n)
 end
+local function nativeFarmApi()
+    if not Config.Farming.AutoFarm then return nil end
+    if autoFarmApi then return autoFarmApi end
+    if Controller.NativeApiRetryAt and os.clock() < Controller.NativeApiRetryAt then return nil end
+    local ok, api = pcall(module, "Client/AutoFarmCmds")
+    if ok and type(api) == "table" and type(api.Enable) == "function" and type(api.Disable) == "function" and type(api.IsEnabled) == "function" then
+        autoFarmApi = api
+        Controller.Stats.AutoFarmError = nil
+        return api
+    end
+    Controller.Stats.AutoFarmStatus = "API unavailable"
+    Controller.Stats.AutoFarmError = tostring(ok and "Incomplete AutoFarmCmds API" or api)
+    Controller.NativeApiRetryAt = os.clock() + 10
+    return nil
+end
+disableNativeFarm = function(token, plot)
+    local api = autoFarmApi or nativeFarmApi()
+    if not api then return end
+    if api.IsEnabled() then
+        Controller.LastOperation = "AutoFarm.Disable()"
+        local disabled = request(function() api.Disable(); return not api.IsEnabled() end, token, plot)
+        assert(disabled, "Не удалось выключить Auto Farm; перемещение отложено")
+    end
+    Controller.Stats.AutoFarmStatus = "Off"
+    Controller.Stats.AutoFarmInZone = false
+end
+local function syncNativeFarm(inside, token, plot)
+    if not Config.Farming.AutoFarm then return end
+    Controller.Stats.AutoFarmInZone = inside
+    if not inside then disableNativeFarm(token, plot); return end
+    local api = nativeFarmApi()
+    if not api then return end
+    if api.IsEnabled() then Controller.Stats.AutoFarmStatus = "On / farm zone"; return end
+    if os.clock() < nativeNextTry then return end
+    nativeNextTry = os.clock() + Config.Farming.AutoFarmRetrySeconds
+    Controller.LastOperation = "AutoFarm.Enable()"
+    local enabled = request(function() api.Enable(); return api.IsEnabled() end, token, plot)
+    Controller.Stats.AutoFarmStatus = enabled and "On / farm zone" or "Enable rejected; direct clicks continue"
+    if enabled then Controller.Stats.AutoFarmError = nil end
+end
+stopNativeFarm = function()
+    if Controller.StoppingAutoFarm then return end
+    if not autoFarmApi then if restoreLocks then restoreLocks() end; return end
+    Controller.StoppingAutoFarm = true
+    task.spawn(function()
+        while Controller.Pending do task.wait(0.1) end
+        local ok, why = pcall(function()
+            if autoFarmApi.IsEnabled() then
+                Controller.Pending = true
+                local disabled, err = pcall(autoFarmApi.Disable)
+                Controller.Pending = false
+                assert(disabled, tostring(err))
+            end
+            assert(not autoFarmApi.IsEnabled(), "Auto Farm остался включён после остановки")
+        end)
+        Controller.Pending = false
+        Controller.StoppingAutoFarm = false
+        Controller.AutoFarmStopError = not ok and tostring(why) or nil
+        Controller.Stats.AutoFarmStatus = ok and "Off" or "Stop error"
+        Controller.Stats.AutoFarmInZone = false
+        if restoreLocks then restoreLocks() end
+    end)
+end
 local function invoke(plot, command, token, ...)
     local args = table.pack(...)
-    Controller.LastOperation = command .. "(" .. tostring(args[1]) .. ", " .. tostring(args[2]) .. ")"
+    local labels = {}
+    for i = 1, args.n do labels[i] = tostring(args[i]) end
+    Controller.LastOperation = command .. "(" .. table.concat(labels, ", ") .. ")"
     return request(function()
         return Network.Invoke("Plots_Invoke", plot.Id, command, table.unpack(args, 1, args.n))
     end, token, plot)
@@ -446,7 +520,17 @@ function Controller:GetReport()
         "Sale mode: " .. tostring(s.SaleMode or "Idle") .. "; protect rarities: " .. tostring(Config.Selling.ProtectRarities),
         "Relock pending: " .. tostring(saleWindow ~= nil) .. "; last error: " .. tostring(s.RelockError),
         "Last interrupted sale: " .. tostring(s.LastSaleError),
+        "Auto Farm: " .. tostring(s.AutoFarmStatus) .. "; farm phase/zone allowed: " .. tostring(s.AutoFarmInZone),
+        "Auto Farm error: " .. tostring(s.AutoFarmError or self.AutoFarmStopError) .. "; stopping: " .. tostring(self.StoppingAutoFarm == true),
+        "Uncertain recalls: " .. tostring(s.UncertainRecalls or 0),
+        "StockPad exit: " .. tostring(s.RecallExitReason),
     }
+    local recall = s.LastRecall
+    if recall then
+        lines[#lines + 1] = string.format("Recall: state=%s slot=%s uid=%s response=%s; inventory %s -> %s; slot UID now=%s",
+            tostring(recall.State), tostring(recall.Index), tostring(recall.Uid), tostring(recall.Response),
+            tostring(recall.UidBefore), tostring(recall.UidNow), tostring(recall.SlotUidNow))
+    end
     for _, track in ipairs(Config.Progression.UpgradeOrder) do
         local item = s.UpgradeTracks and s.UpgradeTracks[track]
         if item then lines[#lines + 1] = string.format("Upgrade %s: %s/%s; next cost=%s; coins=%s; %s", track,
@@ -559,36 +643,80 @@ local function recallHeld(plot, desired, token)
     local slots = {}
     local retries = recallRetries[plot] or {}
     recallRetries[plot] = retries
+    local function uidAmount(uid)
+        local record = type(uid) == "string" and (inventory().Lootbox or {})[uid]
+        return type(record) == "table" and amount(record) or 0
+    end
+    local function changed(operation)
+        local record = (plot:Save("Booth") or {})[tostring(operation.Index)]
+        operation.UidNow = uidAmount(operation.Uid)
+        operation.SlotUidNow = type(record) == "table" and record.Uid or nil
+        return not record or record.Id ~= operation.Id or record.Uid ~= operation.Uid
+            or (operation.UidBefore ~= nil and operation.UidNow > operation.UidBefore)
+    end
     for slot, record in pairs(booth) do
         local tier = type(record) == "table" and type(record.Id) == "string" and tonumber(record.Id:match("^MysteryStore Box ([1-5])$"))
         local index = tonumber(slot)
         local retry = index and retries[index]
+        if retry and retry.State and retry.State ~= "Busy" and retry.State ~= "Cooldown" then
+            if changed(retry) then
+                retry.State = "Confirmed"
+                if type(record) == "table" and record.Id == retry.Id and record.Uid == retry.Uid then
+                    retry = {State = "Cooldown", Id = retry.Id, Uid = retry.Uid, At = os.clock() + Config.Selling.RecallRetrySeconds}
+                    retries[index] = retry
+                else retries[index], retry = nil, nil end
+            end
+        end
+        local awaiting = retry and retry.State and retry.State ~= "Busy" and retry.State ~= "Cooldown"
         local cooling = retry and type(record) == "table" and retry.Id == record.Id and retry.Uid == record.Uid and os.clock() < retry.At
-        if tier and desired[tier] and index and index % 1 == 0 and not cooling then slots[#slots + 1] = {Index = index, Record = record} end
+        if tier and desired[tier] and index and index % 1 == 0 and not cooling and not awaiting then slots[#slots + 1] = {Index = index, Record = record} end
     end
     assert(#slots <= 12, "Неожиданное число слотов стенда")
+    if #slots > 0 then disableNativeFarm(token, plot) end
+    if #slots > 0 and leaveStockPad and not leaveStockPad(plot, token) then return end
     for _, entry in ipairs(slots) do
         check(token, plot)
         local fresh = (plot:Save("Booth") or {})[tostring(entry.Index)]
         if fresh and fresh.Id == entry.Record.Id and fresh.Uid == entry.Record.Uid then
             status("Вернуть коробку со стенда: слот " .. entry.Index)
-            local ok, why = invoke(plot, "BX_Recall", token, entry.Index)
+            local operation = {State = "Sent", PlotId = plot.Id, Index = entry.Index, Id = fresh.Id, Uid = fresh.Uid,
+                UidBefore = uidAmount(fresh.Uid), At = math.huge}
+            retries[entry.Index], Controller.Stats.LastRecall = operation, operation
+            Controller.LastOperation = "BX_Recall(" .. entry.Index .. ")"
+            local ok, why = request(function()
+                local reply = table.pack(Network.Invoke("Plots_Invoke", plot.Id, "BX_Recall", entry.Index))
+                operation.Response = tostring(reply[1])
+                operation.State = reply[1] == false and "Rejected" or "Awaiting"
+                return table.unpack(reply, 1, reply.n)
+            end, token, plot)
             if ok == false then
                 local after = (plot:Save("Booth") or {})[tostring(entry.Index)]
                 local busy = tostring(why):lower():find("a customer is buying that box", 1, true)
                 if busy then
-                    retries[entry.Index] = {Id = fresh.Id, Uid = fresh.Uid, At = os.clock() + Config.Selling.RecallRetrySeconds}
+                    retries[entry.Index] = {State = "Busy", Id = fresh.Id, Uid = fresh.Uid, At = os.clock() + Config.Selling.RecallRetrySeconds}
                     Controller.Stats.DeferredRecalls = (Controller.Stats.DeferredRecalls or 0) + 1
                     status("Коробку покупают: возврат слота " .. entry.Index .. " отложен")
                 elseif after and after.Id == fresh.Id and after.Uid == fresh.Uid then
+                    retries[entry.Index] = nil
                     error("Возврат со стенда отклонён: " .. tostring(why))
+                else retries[entry.Index] = nil
                 end
             else
-                retries[entry.Index] = nil
-                confirmed(function()
+                local deadline = os.clock() + Config.Selling.RecallConfirmationTimeout
+                while not changed(operation) and os.clock() < deadline do
+                    if not servingPriority and priorityOrder(plot) then break end
+                    pause(0.1, token, plot)
+                end
+                if changed(operation) then
+                    operation.State = "Confirmed"
                     local record = (plot:Save("Booth") or {})[tostring(entry.Index)]
-                    return not record or record.Id ~= entry.Record.Id or record.Uid ~= entry.Record.Uid
-                end, token, plot)
+                    retries[entry.Index] = record and record.Id == operation.Id and record.Uid == operation.Uid
+                        and {State = "Cooldown", Id = operation.Id, Uid = operation.Uid, At = os.clock() + Config.Selling.RecallRetrySeconds} or nil
+                else
+                    operation.State = "Uncertain"
+                    Controller.Stats.UncertainRecalls = (Controller.Stats.UncertainRecalls or 0) + 1
+                    status("Возврат слота " .. entry.Index .. " пока не подтверждён; повтор заблокирован, цикл продолжается")
+                end
             end
         end
     end
@@ -827,8 +955,9 @@ local function path(root, value)
     for name in value:gmatch("[^/]+") do root = root and root:FindFirstChild(name) end
     return root
 end
-local function moveTo(target, token, plot)
+moveTo = function(target, token, plot)
     check(token, plot)
+    if not farmArrival then disableNativeFarm(token, plot) end
     closeMenusNow()
     local cf
     if typeof(target) == "CFrame" then cf = target
@@ -857,7 +986,8 @@ local function moveTo(target, token, plot)
                 error(PRIORITY, 0)
             end
             local delta = root.Position - cf.Position
-            if Vector2.new(delta.X, delta.Z).Magnitude <= Config.Movement.ArrivalDistance
+            local arrival = farmArrival and math.min(Config.Movement.ArrivalDistance, 1) or Config.Movement.ArrivalDistance
+            if Vector2.new(delta.X, delta.Z).Magnitude <= arrival
                 and math.abs(delta.Y) <= Config.Movement.HeightTolerance then break end
             if os.clock() > deadline then
                 humanoid:MoveTo(root.Position)
@@ -872,6 +1002,20 @@ local function moveTo(target, token, plot)
     end
     pause(0.4, token, plot)
 end
+leaveStockPad = function(plot, token)
+    local feature = Store.Feature("Pad")
+    if not feature or type(feature.OnPad) ~= "function" or not feature.OnPad() then return true end
+    local landing = Base.ZoneLanding(plot)
+    if not landing then
+        Controller.Stats.RecallExitReason = "Не найдена точка выхода со StockPad; возврат отложен"
+        return false
+    end
+    status("Выходим со StockPad перед возвратом коробок")
+    moveTo(landing, token, plot)
+    local off = not feature.OnPad()
+    Controller.Stats.RecallExitReason = off and nil or "Персонаж ещё на StockPad; возврат отложен"
+    return off
+end
 local function machine(plot, name, token)
     local value = path(model(plot), "Interactable/Machines/" .. name)
     assert(value, "Не найдена машина " .. name)
@@ -883,26 +1027,32 @@ local function machine(plot, name, token)
     closeMenusNow()
 end
 
-local function farm(plot, token)
+local function farmLoop(plot, token)
     if not Config.Farming.Enabled then return end
     status("Фарм")
     local landing = Base.ZoneLanding(plot)
     assert(landing, "Зона фарма ещё не загружена")
-    moveTo(landing, token, plot)
     local zoneRoot = path(model(plot), "BreakArea/BREAK_ZONES")
     assert(zoneRoot, "Не найдены BREAK_ZONES")
     local zones = {}
     for _, item in ipairs(zoneRoot:GetDescendants()) do
         if item:IsA("BasePart") then zones[#zones + 1] = item end
     end
-    local function inZone(position)
+    local function inZone(position, strict)
         for _, zone in ipairs(zones) do
             local delta = zone.CFrame:PointToObjectSpace(position)
-            if math.abs(delta.X) <= zone.Size.X / 2 + 2 and math.abs(delta.Z) <= zone.Size.Z / 2 + 2
+            local margin = strict and 0 or 2
+            if math.abs(delta.X) <= zone.Size.X / 2 + margin and math.abs(delta.Z) <= zone.Size.Z / 2 + margin
                 and math.abs(delta.Y) <= zone.Size.Y / 2 + 15 then return true end
         end
         return false
     end
+    local before = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not before or not inZone(before.Position, true) then disableNativeFarm(token, plot) end
+    farmArrival = true
+    local arrived, why = pcall(moveTo, landing, token, plot)
+    farmArrival = false
+    if not arrived then error(why, 0) end
     local deadline, nextScan, targets = os.clock() + Config.Farming.Duration, 0, {}
     local attackInterval = Config.Farming.AttackInterval / Config.Farming.SpeedMultiplier
     local nextAttack, cursor = os.clock(), 0
@@ -910,6 +1060,8 @@ local function farm(plot, token)
     while os.clock() < deadline do
         check(token, plot)
         if priorityOrder(plot) then return end
+        local farmerRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        syncNativeFarm(farmerRoot ~= nil and inZone(farmerRoot.Position, true), token, plot)
         if os.clock() >= nextScan then
             closeMenusNow()
             targets = {}
@@ -990,6 +1142,12 @@ local function farm(plot, token)
         pause(math.min(0.05, attackInterval), token, plot)
     end
     closeMenusNow()
+end
+local function farm(plot, token)
+    local ok, why = pcall(farmLoop, plot, token)
+    farmArrival = false
+    if Controller.Enabled and not Controller.Pending and token == epoch then disableNativeFarm(token, plot) end
+    if not ok then error(why, 0) end
 end
 
 local function shelfCount(plot, tier)
@@ -1403,6 +1561,8 @@ end
 function Controller:Start()
     if self.Destroyed then return false end
     if self.Pending then status("Предыдущий запрос ещё выполняется"); return false end
+    if self.StoppingAutoFarm then status("Выключается Auto Farm"); return false end
+    if self.AutoFarmStopError then stopNativeFarm(); status("Повторное выключение Auto Farm"); return false end
     if self.RestoringLocks then status("Возвращаются исходные блокировки продаж"); return false end
     if self.RestorationError and next(lockChanges) ~= nil then restoreLocks(); return false end
     if self.UnresolvedCraft and not resolveCraft() then

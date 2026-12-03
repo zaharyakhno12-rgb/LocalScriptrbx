@@ -120,6 +120,7 @@ Config={Enabled=false,UI={Enabled=false},Farming={Enabled=false},Crafting={Confi
 Config.BigBuyers={Enabled=false}
 Config.Selling.ProtectRarities=false
 Config.Selling.BulkSaleEvery=0
+Config.Farming.AutoFarm=false
 events={}
 function emit(name,...)
     for _,entry in ipairs(events[name] or {}) do if entry.connected then entry.fn(...) end end
@@ -736,7 +737,7 @@ assert(findUI('Dashboard').BackgroundColor3.R==9/255)
 assert(findUI('Credit').Text=='Made By Renuwar')
 assert(findUI('Timer').Text=='00:00:00' and findUI('Progress').Text=='Level: 1 | Sales: 135')
 assert(findUI('Wallet').Text:find('Coins: 110.43M',1,true))
-assert(findUI('Version').Text:find('v0.1.6',1,true) and #calls==0)
+assert(findUI('Version').Text:find('v0.1.7',1,true) and #calls==0)
 findUI('HideGUI').Activated:Fire()
 assert(not findUI('Dashboard').Visible and findUI('HideGUI').Text=='Show GUI')
 assert(findUI('StartStop').Parent~=findUI('Dashboard'))
@@ -805,9 +806,9 @@ assert(not ok and tostring(why):find('An old main.luau was returned',1,true))
 ''')
 test('new loader accepts current and future compatible version markers','',r'''
 loadstring=load
-for _,version in ipairs({'0.1.6','0.1.7'}) do
+for _,version in ipairs({'0.1.7','0.1.8'}) do
     game.HttpGet=function(_,url)
-        assert(url:find('v=0.1.6&t=',1,true))
+        assert(url:find('v=0.1.7&t=',1,true))
         return '-- LocalScriptrbx\nlocal VERSION = "'..version..'"\nreturn "loaded"'
     end
     assert(assert(load(LOADER))()=='loaded')
@@ -821,7 +822,7 @@ end}
 local result
 task.spawn(function() result=assert(load(SOURCE))() end)
 tick(20)
-assert(result and result.Version=='0.1.6' and environment.LocalScriptrbx==result)
+assert(result and result.Version=='0.1.7' and environment.LocalScriptrbx==result)
 ''')
 
 UPGRADE_SETUP=r'''
@@ -963,6 +964,164 @@ notice('Post',99,{2}); controller.Config.Movement.Mode='Teleport'
 assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
 assert((controller.Stats.RelockCount or 0)>=1 and not held['2'] and held['3'] and held['4'])
 assert(controller.Enabled and not controller.LastAutomaticStop)
+''')
+
+RECALL_UNCERTAIN=POLICY+r'''
+Config.Selling.Duration=0.1; Config.Selling.RecallConfirmationTimeout=0.2
+booth={['3']={Id='MysteryStore Box 3',Uid='uncertain'}}
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,slot,value)
+    if command=='BX_Recall' then
+        calls[#calls+1]={command=command,uid=slot}; return true
+    end
+    return invoke(name,id,command,slot,value)
+end
+'''
+test('accepted recall with unchanged slot is tracked without stopping or replaying',RECALL_UNCERTAIN,r'''
+controller:Start(); tick(200)
+local sent=0; for _,call in ipairs(calls) do if call.command=='BX_Recall' then sent=sent+1 end end
+assert(controller.Enabled and sent==1 and not controller.LastAutomaticStop)
+assert(controller.Stats.LastRecall.State=='Uncertain' and controller.Stats.UncertainRecalls==1)
+assert((controller.Stats.SaleCycles or 0)>1 and controller:GetReport():find('Recall: state=Uncertain slot=3',1,true))
+''')
+test('a different box is not blocked by an older uncertain recall',RECALL_UNCERTAIN,r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.LastRecall and controller.Stats.LastRecall.State=='Uncertain' end,80))
+booth['3']={Id='MysteryStore Box 3',Uid='different'}
+assert(untilTrue(function() return controller.Stats.LastRecall.Uid=='different' end,80))
+assert(controller.Enabled)
+''')
+test('inventory gain can confirm recall even when the slot UID stays the same',RECALL_UNCERTAIN+r'''
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,slot,value)
+    local reply=invoke(name,id,command,slot,value)
+    if command=='BX_Recall' then save.Inventory.Lootbox.uncertain={id='MysteryStore Box 3',_am=1} end
+    return reply
+end
+Config.Timing.CycleDelay=60
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.LastRecall and controller.Stats.LastRecall.State=='Confirmed' end,80))
+assert(controller.Enabled and controller.Stats.LastRecall.UidNow==1 and booth['3'])
+''')
+test('recall leaves the stocking pad before invoking the server',POLICY+r'''
+onPad=true; walkedOff=false
+booth={['3']={Id='MysteryStore Box 3',Uid='stocking'}}
+local feature=modules['Client/MysteryStoreCmds'].Feature
+modules['Client/MysteryStoreCmds'].Feature=function(name)
+    if name=='Pad' then return {OnPad=function() return onPad end} end
+    local value=feature(name); value.ZoneLanding=function() return CFrame.new() end; return value
+end
+character.PivotTo=function() onPad=false; walkedOff=true end
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,...)
+    if command=='BX_Recall' then assert(walkedOff and not onPad) end
+    return invoke(name,id,command,...)
+end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return not booth['3'] end,100))
+assert(controller.Enabled and walkedOff)
+''')
+test('remaining on StockPad defers recall rather than reissuing it',POLICY+r'''
+booth={['3']={Id='MysteryStore Box 3',Uid='stocking'}}
+local feature=modules['Client/MysteryStoreCmds'].Feature
+modules['Client/MysteryStoreCmds'].Feature=function(name)
+    if name=='Pad' then return {OnPad=function() return true end} end
+    local value=feature(name); value.ZoneLanding=function() return CFrame.new() end; return value
+end
+''',r'''
+controller:Start(); tick(70)
+assert(controller.Enabled and controller.Stats.RecallExitReason)
+for _,call in ipairs(calls) do assert(call.command~='BX_Recall') end
+''')
+
+NATIVE_FARM=FARM_SETUP+r'''
+Config.Farming.AutoFarm=true; Config.Timing.CycleDelay=60
+afEnabled=false; afCalls={}; afAllowed=true
+farmPosition=setmetatable({X=0,Y=0,Z=0}, {__sub=function(a,b) return {X=0,Y=0,Z=0,Magnitude=0} end})
+character.FindFirstChild=function() return {Position=farmPosition} end
+modules['Client/AutoFarmCmds']={
+    IsEnabled=function() return afEnabled end,
+    Enable=function()
+        afCalls[#afCalls+1]={action='enable',x=farmPosition.X,at=clock}
+        if afLatency then task.wait(afLatency) end
+        if afAllowed then afEnabled=true end
+    end,
+    Disable=function()
+        afCalls[#afCalls+1]={action='disable',x=farmPosition.X,at=clock}
+        if afLatency then task.wait(afLatency) end
+        afEnabled=false
+    end,
+}
+'''
+test('native Auto Farm enables inside zone and disables at farm completion',NATIVE_FARM,r'''
+controller:Start(); tick(80)
+assert(#afCalls==2 and afCalls[1].action=='enable' and afCalls[1].x==0 and afCalls[2].action=='disable')
+assert(not afEnabled and controller.Enabled and controller.Stats.AutoFarmStatus=='Off')
+''')
+test('already enabled native Auto Farm is not redundantly enabled',NATIVE_FARM+r'''
+afEnabled=true
+''',r'''
+controller:Start(); tick(80)
+assert(#afCalls==1 and afCalls[1].action=='disable' and not afEnabled)
+''')
+test('native Auto Farm does not enable outside the farm zone',NATIVE_FARM+r'''
+farmPosition.X=100
+''',r'''
+controller:Start(); tick(80)
+assert(#afCalls==0 and not afEnabled and controller.Enabled)
+''')
+test('leaving the farm zone turns native Auto Farm off on the next check',NATIVE_FARM+r'''
+Config.Farming.Duration=10
+''',r'''
+controller:Start()
+assert(untilTrue(function() return afEnabled end,80))
+farmPosition.X=100
+assert(untilTrue(function() return not afEnabled end,20))
+assert(#afCalls==2 and afCalls[2].action=='disable')
+''')
+test('native enable rejection is bounded and direct clicks continue',NATIVE_FARM+r'''
+afAllowed=false; Config.Farming.Duration=2
+''',r'''
+controller:Start(); tick(80)
+assert(#afCalls==1 and afCalls[1].action=='enable' and not afEnabled)
+assert(controller.Enabled and controller.Stats.AttackAttempts>0)
+''')
+test('priority buyer shuts native Auto Farm off before leaving farm',NATIVE_FARM+BUYERS+r'''
+Config.Farming.Duration=60; Config.Farming.AutoFarm=true
+''',r'''
+controller:Start()
+assert(untilTrue(function() return afEnabled end,100))
+notice('Post',177,{2})
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
+assert(not afEnabled and afCalls[#afCalls].action=='disable')
+''')
+test('stop during native enable waits then disables without a second enable',NATIVE_FARM+r'''
+afLatency=0.5; Config.Timing.RequestTimeout=5
+''',r'''
+controller:Start()
+assert(untilTrue(function() return #afCalls==1 end,80))
+controller:Stop(); assert(not controller:Start())
+tick(80)
+assert(not afEnabled and #afCalls==2 and afCalls[2].action=='disable')
+assert(not controller.Pending and not controller.StoppingAutoFarm and not controller.AutoFarmStopError)
+''')
+
+test('Stop disables native Auto Farm before restoring sale locks',NATIVE_FARM+POLICY+r'''
+afLatency=0.3; Config.Timing.RequestTimeout=5
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,tier,value)
+    if command=='BX_Hold' and value==false then assert(not afEnabled and not controller.StoppingAutoFarm) end
+    return invoke(name,id,command,tier,value)
+end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return afEnabled end,150))
+controller:Stop(); tick(100)
+assert(not afEnabled and not controller.StoppingAutoFarm and not controller.RestoringLocks)
+assert(not controller.AutoFarmStopError and not controller.RestorationError)
+for tier=2,5 do assert(not held[tostring(tier)]) end
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)
