@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.2: change these settings before running.
+-- LocalScriptrbx v0.1.3: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -19,8 +19,22 @@ getgenv().Config = {
         MaxPerRequest = 1000, -- client batch cap; server may reject a lower limit
         MaxRequestsPerCycle = 20,
         ConfirmationTimeout = 20, -- wait for inventory updates after each craft
+        MythicalFromBaseLevel = 3, -- no Legendary->Mythical crafting below this base level
     },
-    Selling = {Enabled = true, Duration = 30},
+    Selling = {
+        Enabled = true,
+        Duration = 30,
+        ProtectRarities = true, -- preserve Rare/Epic/Legendary; sell Mythical from base3
+        RecallHeldBoxes = true, -- return protected boxes that are already on the booth
+        RestoreLocksOnStop = true, -- return only flags changed by this controller
+    },
+    BigBuyers = {
+        Enabled = true,
+        MaxPending = 16,
+        ArrivalGrace = 25,
+        RetrySeconds = 5,
+        MaxWait = 90,
+    },
     Progression = {
         Enabled = true,
         MaxBaseLevel = 5,
@@ -49,16 +63,18 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.2 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.3 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.2"
+local VERSION = "0.1.3"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
+    if old.RestoringLocks then error("Sale locks are still being restored. Wait before reloading.") end
     if old.Pending then error("A previous server request is still pending. Wait before reloading.") end
     if old.UnresolvedCraft and type(old.RecheckCraft) == "function" then old:RecheckCraft() end
     if old.UnresolvedCraft then error("An earlier craft has not been reconciled. Use LocalScriptrbx:CopyReport() before reloading.") end
     old:Destroy()
+    assert(not old.RestoringLocks, "Предыдущий скрипт возвращает настройки продаж. Повтори запуск после завершения.")
 end
 
 local function merge(base, override)
@@ -78,8 +94,9 @@ local Config = merge({
     Enabled = false,
     Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 10,
         MaxBurst = 8, AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
-    Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20},
-    Selling = {Enabled = true, Duration = 30},
+    Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20, MythicalFromBaseLevel = 3},
+    Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true},
+    BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90},
     Progression = {
         Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4,
         TargetsBeforeNextLevel = {1, 2, 4, 6},
@@ -105,6 +122,11 @@ bounded(Config.Crafting.BasicReserve, 0, 1e12, "Crafting.BasicReserve")
 bounded(Config.Crafting.MaxPerRequest, 1, 1000, "Crafting.MaxPerRequest")
 bounded(Config.Crafting.MaxRequestsPerCycle, 1, 100, "Crafting.MaxRequestsPerCycle")
 bounded(Config.Crafting.ConfirmationTimeout, 1, 120, "Crafting.ConfirmationTimeout")
+bounded(Config.Crafting.MythicalFromBaseLevel, 1, 5, "Crafting.MythicalFromBaseLevel")
+bounded(Config.BigBuyers.MaxPending, 1, 32, "BigBuyers.MaxPending")
+bounded(Config.BigBuyers.ArrivalGrace, 1, 120, "BigBuyers.ArrivalGrace")
+bounded(Config.BigBuyers.RetrySeconds, 1, 60, "BigBuyers.RetrySeconds")
+bounded(Config.BigBuyers.MaxWait, 1, 180, "BigBuyers.MaxWait")
 bounded(Config.Selling.Duration, 0, 3600, "Selling.Duration")
 bounded(Config.Progression.MaxBaseLevel, 1, 5, "Progression.MaxBaseLevel")
 bounded(Config.Progression.UpgradeCap, 0, 100, "Progression.UpgradeCap")
@@ -141,7 +163,8 @@ local function module(path)
     end
     return require(item)
 end
-local Base = module("Client/MysteryStoreCmds").Feature("Base")
+local Store = module("Client/MysteryStoreCmds")
+local Base = Store.Feature("Base")
 local Save = module("Client/Save")
 local Network = module("Client/Network")
 local Recipes = module("Util/MysteryStoreCombine")
@@ -170,6 +193,9 @@ local activeHumanoid
 local savedWalkSpeeds = setmetatable({}, {__mode = "k"})
 local recentTargets = {}
 local resolveCraft
+local priorityOrder, servePriority, restoreLocks, seedBuyerOrder
+local lockChanges = {}
+local orders = {}
 local CANCEL = "__LocalScriptrbx_Cancelled__"
 local function closeMenusNow()
     if not Config.UI.AutoCloseMenus then return end
@@ -185,8 +211,8 @@ end
 local function refreshDetails()
     if detailLabel then
         local s = Controller.Stats
-        detailLabel.Text = string.format("База: %s · цели: %d · атаки: %d · урон: %d\n%s",
-            tostring(s.BaseLevel or "?"), s.Targets, s.AttackAttempts, s.DamageConfirmations, s.CraftReason)
+        detailLabel.Text = string.format("База: %s · цели: %d · атаки: %d · урон: %d\n%s\n%s",
+            tostring(s.BaseLevel or "?"), s.Targets, s.AttackAttempts, s.DamageConfirmations, s.CraftReason, s.BuyerStatus or "")
     end
 end
 local function status(message)
@@ -215,6 +241,7 @@ function Controller:Stop(reason)
     end
     if reason then status(reason) end
     repaint()
+    if restoreLocks then restoreLocks() end
 end
 if Breakables.DamageDealt and type(Breakables.DamageDealt.Connect) == "function" then
     connections[#connections + 1] = Breakables.DamageDealt:Connect(function(record, _, damage, fromPet, sourcePlayer)
@@ -369,6 +396,10 @@ function Controller:GetReport()
         "Base: " .. tostring(s.BaseLevel) .. " (" .. tostring(s.LevelSource) .. ")",
         string.format("Targets: %d; attack attempts: %d; own damage confirmations: %d", s.Targets, s.AttackAttempts, s.DamageConfirmations),
         "Craft: " .. s.CraftReason,
+        "Buyer: " .. tostring(s.BuyerStatus or "none"),
+        "Confirmed priority sales: " .. tostring(s.PrioritySales or 0),
+        "Restoring locks: " .. tostring(self.RestoringLocks == true),
+        "Restore error: " .. tostring(self.RestorationError),
     }
     if operation then
         pcall(observeCraft, operation)
@@ -387,6 +418,195 @@ function Controller:CopyReport()
         if not ok then warn("Clipboard: " .. tostring(err)) end
     end
     return report
+end
+local function saleLocks(plot)
+    assert(Base.Plot() == plot, "Участок изменился при проверке продаж")
+    local instance = Store.Instance()
+    assert(instance and type(instance.GetSavedValue) == "function", "Не доступны настройки BoxLocks; продажа пропущена")
+    local value = instance:GetSavedValue("BoxLocks")
+    assert(value == nil or type(value) == "table", "Неизвестный формат BoxLocks")
+    return instance, value or {}
+end
+local function normalSalePolicy(plot)
+    return {[2] = true, [3] = true, [4] = true, [5] = level(plot) < Config.Crafting.MythicalFromBaseLevel}
+end
+local function setSalePolicy(plot, desired, token)
+    if not Config.Selling.ProtectRarities then return end
+    -- Close tiers first, then open the requested ones. This avoids exposing reserves
+    -- while the character happens to be standing on StockPad.
+    for _, state in ipairs({true, false}) do
+        for tier = 2, 5 do
+            if desired[tier] == state then
+                check(token, plot)
+                local instance, locks = saleLocks(plot)
+                local current = locks[tostring(tier)] == true
+                if current ~= state then
+                    local changes = lockChanges[instance]
+                    if not changes then changes = {Original = {}, Applied = {}}; lockChanges[instance] = changes end
+                    local newlyOwned = changes.Original[tier] == nil
+                    if newlyOwned then changes.Original[tier] = current end
+                    local previousApplied = changes.Applied[tier]
+                    changes.Applied[tier] = state
+                    status("Продажа: " .. (state and "сохранить" or "разрешить") .. " тир " .. tier)
+                    local ok, why = invoke(plot, "BX_Hold", token, tier, state)
+                    if ok == false then
+                        changes.Applied[tier] = previousApplied
+                        if newlyOwned then changes.Original[tier] = nil end
+                        error("Не удалось изменить блокировку продаж: " .. tostring(why))
+                    end
+                    confirmed(function()
+                        local _, updated = saleLocks(plot)
+                        return (updated[tostring(tier)] == true) == state
+                    end, token, plot)
+                end
+            end
+        end
+    end
+end
+local function recallHeld(plot, desired, token)
+    if not Config.Selling.ProtectRarities or not Config.Selling.RecallHeldBoxes then return end
+    local booth = plot:Save("Booth") or {}
+    assert(type(booth) == "table", "Неизвестный формат стенда")
+    local slots = {}
+    for slot, record in pairs(booth) do
+        local tier = type(record) == "table" and type(record.Id) == "string" and tonumber(record.Id:match("^MysteryStore Box ([1-5])$"))
+        local index = tonumber(slot)
+        if tier and desired[tier] and index and index % 1 == 0 then slots[#slots + 1] = {Index = index, Record = record} end
+    end
+    assert(#slots <= 12, "Неожиданное число слотов стенда")
+    for _, entry in ipairs(slots) do
+        check(token, plot)
+        local fresh = (plot:Save("Booth") or {})[tostring(entry.Index)]
+        if fresh and fresh.Id == entry.Record.Id and fresh.Uid == entry.Record.Uid then
+            status("Вернуть коробку со стенда: слот " .. entry.Index)
+            local ok, why = invoke(plot, "BX_Recall", token, entry.Index)
+            if ok == false then error("Возврат со стенда отклонён: " .. tostring(why)) end
+            confirmed(function()
+                local record = (plot:Save("Booth") or {})[tostring(entry.Index)]
+                return not record or record.Id ~= entry.Record.Id or record.Uid ~= entry.Record.Uid
+            end, token, plot)
+        end
+    end
+end
+restoreLocks = function()
+    if not Config.Selling.RestoreLocksOnStop or Controller.RestoringLocks or next(lockChanges) == nil then return end
+    Controller.RestoringLocks, Controller.RestorationError = true, nil
+    task.spawn(function()
+        -- An already sent operation must finish before restoration is safe.
+        while Controller.Pending do task.wait(0.1) end
+        local ok, why = pcall(function()
+            for instance, changes in pairs(lockChanges) do
+                local plot = Base.Plot()
+                if plot and Store.Instance() == instance then
+                  for tier, original in pairs(changes.Original) do
+                    if Store.Instance() ~= instance or Base.Plot() ~= plot then break end
+                    local _, locks = saleLocks(plot)
+                    local current = locks[tostring(tier)] == true
+                    local applied = changes.Applied[tier]
+                    if current == applied and current ~= original then
+                        Controller.Pending = true
+                        local reply = table.pack(pcall(Network.Invoke, "Plots_Invoke", plot.Id, "BX_Hold", tier, original))
+                        Controller.Pending = false
+                        assert(reply[1] and reply[2] ~= false, "Не удалось вернуть блокировку тира " .. tier)
+                        local deadline = os.clock() + Config.Timing.ReplicationTimeout
+                        repeat
+                            if Store.Instance() ~= instance or Base.Plot() ~= plot then break end
+                            local _, updated = saleLocks(plot)
+                            if (updated[tostring(tier)] == true) == original then break end
+                            assert(os.clock() < deadline, "Возврат блокировок не подтверждён")
+                            task.wait(0.1)
+                        until false
+                    end
+                    -- If the user changed a flag independently, leave that value alone.
+                    changes.Original[tier], changes.Applied[tier] = nil, nil
+                  end
+                end
+                -- Old-instance settings must never be written into a new session.
+                lockChanges[instance] = nil
+            end
+        end)
+        Controller.RestoringLocks = false
+        if not ok then Controller.RestorationError = tostring(why); warn("[LocalScriptrbx] " .. tostring(why)) end
+    end)
+end
+local function serverNow()
+    return workspace:GetServerTimeNow()
+end
+local function orderCounts(list)
+    local counts, size = {}, 0
+    for _, tier in ipairs(type(list) == "table" and list or {}) do
+        if type(tier) ~= "number" or tier % 1 ~= 0 or tier < 1 or tier > 5 then return nil end
+        counts[tier], size = (counts[tier] or 0) + 1, size + 1
+        if size > 12 then return nil end
+    end
+    return size > 0 and counts or nil
+end
+local function receiveBuyer(event, payload)
+    if not Config.BigBuyers.Enabled or Controller.Destroyed or type(payload) ~= "table" then return end
+    local plot = Base.Plot()
+    if not plot or not Store.Instance() then return end
+    local now = serverNow()
+    if payload.Base ~= nil and payload.Base ~= plot.Id then return end
+    if event == "MST_Customer" and payload.Kind == "Snapshot" then
+        for _, item in ipairs(type(payload.List) == "table" and payload.List or {}) do
+            if type(item) == "table" then
+                local entry = table.clone and table.clone(item) or {}
+                if not table.clone then for k, v in pairs(item) do entry[k] = v end end
+                entry.Kind = "Spawn"
+                receiveBuyer(event, entry)
+            end
+        end
+        return
+    end
+    local prefix = event == "MST_Order" and "order:" or "customer:"
+    local key = payload.Id ~= nil and prefix .. tostring(payload.Id) or nil
+    local existing = key and orders[key]
+    if existing and ((event == "MST_Order" and payload.Kind == "Claim" and payload.Owner == player.UserId)
+        or (event == "MST_Customer" and payload.Kind == "Leave" and payload.Sold == true)) then
+        if existing.State ~= "Sold" then Controller.Stats.PrioritySales = (Controller.Stats.PrioritySales or 0) + 1 end
+        existing.State = "Sold"
+        Controller.Stats.BuyerStatus = "Заказ: продажа подтверждена сервером"
+        return
+    end
+    if existing and (payload.Kind == "End" or payload.Kind == "Leave") then existing.State = "Ended"; return end
+    local list
+    if event == "MST_Rare" and payload.Kind == "Announce" then list = payload.Boxes
+    elseif event == "MST_Order" and payload.Kind == "Post" then list = payload.Basket
+    elseif event == "MST_Customer" and payload.Kind == "Spawn" and payload.Base == plot.Id
+        and type(payload.Tier) == "number" and payload.Tier >= 4 and type(payload.Want) == "number" then list = {payload.Want}
+    else return end
+    local needed = orderCounts(list)
+    if not needed then
+        Controller.Stats.BuyerStatus = "Уведомление покупателя: нет распознанного списка коробок"
+        return
+    end
+    local arrive = type(payload.ArriveAt) == "number" and payload.ArriveAt or now
+    local ends = type(payload.Ends) == "number" and payload.Ends or arrive + Config.BigBuyers.ArrivalGrace
+    if arrive ~= arrive or ends ~= ends or ends == math.huge or ends <= now then return end
+    key = key or "announce:" .. tostring(payload.Base or plot.Id) .. ":" .. tostring(arrive)
+    existing = orders[key]
+    if existing and existing.State ~= "Pending" then return end
+    local count = 0
+    for id, order in pairs(orders) do
+        if order.Ends <= now then orders[id] = nil else count = count + 1 end
+    end
+    if not existing and count >= Config.BigBuyers.MaxPending then return end
+    orders[key] = existing or {Key = key, Needed = needed, Ends = ends, PlotId = plot.Id,
+        State = "Pending", Title = tostring(payload.Title or "Большой покупатель"), NextAttempt = 0}
+    Controller.Stats.BuyerStatus = "Обнаружен заказ: " .. orders[key].Title
+end
+priorityOrder = function(plot)
+    if not Config.BigBuyers.Enabled then return nil end
+    local now, best = serverNow(), nil
+    for key, order in pairs(orders) do
+        if order.Ends <= now then orders[key] = nil
+        elseif order.State == "Pending" and order.PlotId == plot.Id and order.NextAttempt <= now then
+            if order.Needed[5] and level(plot) < Config.Crafting.MythicalFromBaseLevel then
+                Controller.Stats.BuyerStatus = "Заказ Mythical отложен: нужна база " .. Config.Crafting.MythicalFromBaseLevel
+            elseif not best or order.Ends < best.Ends then best = order end
+        end
+    end
+    return best
 end
 local function partOf(instance)
     if not instance then return nil end
@@ -480,6 +700,7 @@ local function farm(plot, token)
     recentTargets = {}
     while os.clock() < deadline do
         check(token, plot)
+        if priorityOrder(plot) then return end
         if os.clock() >= nextScan then
             closeMenusNow()
             targets = {}
@@ -559,7 +780,20 @@ local function farm(plot, token)
     closeMenusNow()
 end
 
-local function craft(plot, token)
+local function shelfCount(plot, tier)
+    local count = 0
+    for _, record in pairs(plot:Save("Booth") or {}) do
+        if type(record) == "table" and record.Id == "MysteryStore Box " .. tier then count = count + 1 end
+    end
+    return count
+end
+local function usableBoxes(tier)
+    local records, _ = boxes(tier)
+    local total = 0
+    for _, record in ipairs(records) do total = total + record.amount end
+    return total
+end
+local function craft(plot, token, wantedCounts)
     if not Config.Crafting.Enabled then Controller.Stats.CraftReason = "Крафт выключен"; return end
     status("Крафт коробок")
     local moved, calls, produced = false, 0, 0
@@ -567,19 +801,35 @@ local function craft(plot, token)
     local basicReserve = Config.Crafting.ReserveByTier[1] or Config.Crafting.BasicReserve
     Controller.Stats.CraftReason = string.format("Крафт: Basic %d, резерв %d", basicCount, math.ceil(basicReserve))
     refreshDetails()
+    local required = wantedCounts and {}
+    if wantedCounts then
+        for tier, count in pairs(wantedCounts) do required[tier] = count end
+        for tier = 5, 2, -1 do
+            local shortage = math.max(0, (required[tier] or 0) - usableBoxes(tier) - shelfCount(plot, tier))
+            if shortage > 0 then
+                local ratio = Recipes.Ratio(tier - 1)
+                if type(ratio) ~= "number" or ratio < 1 or ratio ~= ratio or ratio == math.huge then return end
+                required[tier - 1] = (required[tier - 1] or 0) + shortage * math.floor(ratio)
+            end
+        end
+    end
     for tier = 1, 4 do
         while calls < Config.Crafting.MaxRequestsPerCycle do
             check(token, plot)
+            if tier == 4 and level(plot) < Config.Crafting.MythicalFromBaseLevel then break end
+            if not wantedCounts and priorityOrder(plot) then return end
             local ratio = Recipes.Ratio(tier)
             if type(ratio) ~= "number" or ratio ~= ratio or ratio < 1 or ratio == math.huge then break end
             ratio = math.floor(ratio)
             local records, total = boxes(tier)
             local reserve = Config.Crafting.ReserveByTier[tier]
             if reserve == nil then reserve = tier == 1 and Config.Crafting.BasicReserve or 0 end
+            if wantedCounts then reserve = math.max(reserve, (wantedCounts[tier] or 0) - shelfCount(plot, tier)) end
             local budget = math.max(0, total - math.ceil(reserve))
             local chosen, output
             for _, record in ipairs(records) do
                 local count = math.min(math.floor(math.min(record.amount, budget) / ratio), math.floor(Config.Crafting.MaxPerRequest))
+                if required then count = math.min(count, math.max(0, (required[tier + 1] or 0) - usableBoxes(tier + 1) - shelfCount(plot, tier + 1))) end
                 if count > 0 then chosen, output = record, count; break end
             end
             if not chosen then break end
@@ -640,11 +890,55 @@ local function craft(plot, token)
 end
 local function sell(plot, token)
     if not Config.Selling.Enabled then return end
+    local policy = normalSalePolicy(plot)
+    setSalePolicy(plot, policy, token)
+    recallHeld(plot, policy, token)
     status("Продажа / пополнение стенда")
     local pad = path(model(plot), "StockPad")
     assert(pad, "Не найден StockPad; путь продажи требует проверки")
     moveTo(pad, token, plot)
-    pause(Config.Selling.Duration, token, plot)
+    local deadline = os.clock() + Config.Selling.Duration
+    while os.clock() < deadline do
+        if priorityOrder(plot) then return end
+        pause(0.1, token, plot)
+    end
+end
+servePriority = function(plot, token)
+    if not Config.Selling.Enabled then return false end
+    local order = priorityOrder(plot)
+    if not order then return false end
+    -- Rare+ remain protected until the requested basket has been prepared.
+    local normal = normalSalePolicy(plot)
+    setSalePolicy(plot, normal, token)
+    recallHeld(plot, normal, token)
+    Controller.Stats.BuyerStatus = "Готовим заказ: " .. order.Title
+    craft(plot, token, order.Needed)
+    if order.State ~= "Pending" or order.Ends <= serverNow() then return true end
+    for tier, count in pairs(order.Needed) do
+        if usableBoxes(tier) + shelfCount(plot, tier) < count then
+            order.NextAttempt = serverNow() + Config.BigBuyers.RetrySeconds
+            Controller.Stats.BuyerStatus = "Для заказа не хватает коробок тира " .. tier .. "; продолжаем фарм"
+            return true
+        end
+    end
+    local desired = {[2] = true, [3] = true, [4] = true, [5] = true}
+    for tier in pairs(order.Needed) do desired[tier] = false end
+    setSalePolicy(plot, desired, token)
+    recallHeld(plot, desired, token)
+    status("Приоритетная продажа: " .. order.Title)
+    local pad = path(model(plot), "StockPad")
+    assert(pad, "Не найден StockPad для приоритетной продажи")
+    moveTo(pad, token, plot)
+    local deadline = math.min(order.Ends, serverNow() + Config.BigBuyers.MaxWait)
+    while order.State == "Pending" and serverNow() < deadline do pause(0.1, token, plot) end
+    if order.State == "Sold" then Controller.Stats.BuyerStatus = "Заказ: покупка подтверждена сервером"
+    else
+        order.NextAttempt = serverNow() + Config.BigBuyers.RetrySeconds
+        Controller.Stats.BuyerStatus = "Коробки предложены; покупка не подтверждена"
+    end
+    setSalePolicy(plot, normalSalePolicy(plot), token)
+    recallHeld(plot, normalSalePolicy(plot), token)
+    return true
 end
 
 local function upgrades(plot, token, target)
@@ -747,6 +1041,10 @@ local function run(token)
             local plot = Base.Plot()
             if not plot then status("Ожидание своего участка"); pause(1, token); return end
             inventory()
+            local policy = normalSalePolicy(plot)
+            setSalePolicy(plot, policy, token)
+            recallHeld(plot, policy, token)
+            if servePriority(plot, token) then return end
             if Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
                 and Config.Progression.StopAtMaxLevel then
                 decor(plot, token)
@@ -763,8 +1061,11 @@ local function run(token)
                 return
             end
             farm(plot, token)
+            if servePriority(plot, token) then return end
             craft(plot, token)
+            if servePriority(plot, token) then return end
             sell(plot, token)
+            if servePriority(plot, token) then return end
             progress(plot, token)
             closeMenusNow()
             pause(Config.Timing.CycleDelay, token, plot)
@@ -783,6 +1084,8 @@ end
 function Controller:Start()
     if self.Destroyed then return false end
     if self.Pending then status("Предыдущий запрос ещё выполняется"); return false end
+    if self.RestoringLocks then status("Возвращаются исходные блокировки продаж"); return false end
+    if self.RestorationError and next(lockChanges) ~= nil then restoreLocks(); return false end
     if self.UnresolvedCraft and not resolveCraft() then
         status("Предыдущий крафт не подтверждён. Скопируй отчёт; повтор не отправлен.")
         return false
@@ -791,6 +1094,7 @@ function Controller:Start()
     self.Enabled = true
     epoch = epoch + 1
     worker = true
+    if seedBuyerOrder then pcall(seedBuyerOrder) end
     repaint()
     task.spawn(run, epoch)
     return true
@@ -811,7 +1115,7 @@ if Config.UI.Enabled then
     assert(parent, "PlayerGui unavailable")
     gui.Parent = parent
     local frame = Instance.new("Frame")
-    frame.Size = UDim2.fromOffset(340, 245)
+    frame.Size = UDim2.fromOffset(360, 275)
     frame.Position = UDim2.fromOffset(Config.UI.X, Config.UI.Y)
     frame.BackgroundColor3 = Color3.fromRGB(27, 30, 40)
     frame.Parent = gui
@@ -841,7 +1145,7 @@ if Config.UI.Enabled then
     statusLabel.TextWrapped = true
     statusLabel.Parent = frame
     detailLabel = Instance.new("TextLabel")
-    detailLabel.Size = UDim2.new(1, -24, 0, 58)
+    detailLabel.Size = UDim2.new(1, -24, 0, 86)
     detailLabel.Position = UDim2.fromOffset(12, 94)
     detailLabel.BackgroundTransparency = 1
     detailLabel.TextColor3 = Color3.fromRGB(160, 185, 210)
@@ -851,7 +1155,7 @@ if Config.UI.Enabled then
     detailLabel.Parent = frame
     button = Instance.new("TextButton")
     button.Size = UDim2.new(1, -24, 0, 36)
-    button.Position = UDim2.fromOffset(12, 158)
+    button.Position = UDim2.fromOffset(12, 188)
     button.Font = Enum.Font.GothamBold
     button.TextSize = 15
     button.TextColor3 = Color3.new(1, 1, 1)
@@ -860,7 +1164,7 @@ if Config.UI.Enabled then
     buttonCorner.Parent = button
     local reportButton = Instance.new("TextButton")
     reportButton.Size = UDim2.new(1, -24, 0, 30)
-    reportButton.Position = UDim2.fromOffset(12, 201)
+    reportButton.Position = UDim2.fromOffset(12, 231)
     reportButton.BackgroundColor3 = Color3.fromRGB(57, 68, 91)
     reportButton.TextColor3 = Color3.new(1, 1, 1)
     reportButton.Font = Enum.Font.Gotham
@@ -890,5 +1194,35 @@ if Config.UI.Enabled then
     status("Готово. Нажми ВКЛ")
 end
 
+if Config.BigBuyers.Enabled then
+    local ok, why = pcall(function()
+        connections[#connections + 1] = Network.Fired("Instancing_FireCustomFromServer"):Connect(function(_, event, payload)
+            if event == "MST_Rare" or event == "MST_Order" or event == "MST_Customer" then
+                local received, err = pcall(receiveBuyer, event, payload)
+                if not received then Controller.Stats.BuyerStatus = "Ошибка данных покупателя: " .. tostring(err) end
+            end
+        end)
+        seedBuyerOrder = function()
+            if type(player.GetAttribute) ~= "function" or type(workspace.GetAttribute) ~= "function" then return end
+            if (tonumber(player:GetAttribute("MysteryStoreOrderPlace")) or 0) > 0 then return end
+            local raw = player:GetAttribute("MysteryStoreOrderBasket")
+            if type(raw) ~= "string" then return end
+            local basket = {}
+            for value in raw:gmatch("[^,]+") do basket[#basket + 1] = tonumber(value) or 0 end
+            local id, ends = workspace:GetAttribute("MysteryStoreOrderId"), workspace:GetAttribute("MysteryStoreOrderEnds")
+            if type(id) == "number" and type(ends) == "number" then
+                receiveBuyer("MST_Order", {Kind = "Post", Id = id, Ends = ends, Basket = basket, Title = "Celebrity Order"})
+            end
+        end
+        if type(player.GetAttributeChangedSignal) == "function" then
+            connections[#connections + 1] = player:GetAttributeChangedSignal("MysteryStoreOrderBasket"):Connect(function() pcall(seedBuyerOrder) end)
+        end
+        if type(workspace.GetAttributeChangedSignal) == "function" then
+            connections[#connections + 1] = workspace:GetAttributeChangedSignal("MysteryStoreOrderEnds"):Connect(function() pcall(seedBuyerOrder) end)
+        end
+        Controller.Stats.BuyerStatus = "Уведомления покупателей подключены"
+    end)
+    if not ok then Controller.Stats.BuyerStatus = "Уведомления не подключены: " .. tostring(why) end
+end
 if Config.Enabled then Controller:Start() end
 return Controller

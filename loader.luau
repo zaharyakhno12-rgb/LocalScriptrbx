@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.2: change these settings before running.
+-- LocalScriptrbx v0.1.3: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -19,8 +19,22 @@ getgenv().Config = {
         MaxPerRequest = 1000, -- client batch cap; server may reject a lower limit
         MaxRequestsPerCycle = 20,
         ConfirmationTimeout = 20, -- wait for inventory updates after each craft
+        MythicalFromBaseLevel = 3, -- no Legendary->Mythical crafting below this base level
     },
-    Selling = {Enabled = true, Duration = 30},
+    Selling = {
+        Enabled = true,
+        Duration = 30,
+        ProtectRarities = true, -- preserve Rare/Epic/Legendary; sell Mythical from base3
+        RecallHeldBoxes = true, -- return protected boxes that are already on the booth
+        RestoreLocksOnStop = true, -- return only flags changed by this controller
+    },
+    BigBuyers = {
+        Enabled = true,
+        MaxPending = 16,
+        ArrivalGrace = 25,
+        RetrySeconds = 5,
+        MaxWait = 90,
+    },
     Progression = {
         Enabled = true,
         MaxBaseLevel = 5,
@@ -50,7 +64,7 @@ getgenv().Config = {
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.2"
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.3"
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))

@@ -54,12 +54,13 @@ function character:FindFirstChild() return {Position={}} end
 function character:PivotTo() end
 player={Character=character,Name='Tester',UserId=1}
 save={Inventory={Lootbox={a={id='MysteryStore Box 1',_am=153}, b={id='MysteryStore Box 2',_am=143},c={id='MysteryStore Box 3',_am=9},d={id='MysteryStore Box 4',_am=3}}}}
-baseLevel=1; tiers={}
+baseLevel=1; tiers={}; booth={}; held={}
+instance={GetSavedValue=function(_,key) if key=='BoxLocks' then return held end end}
 plot={Id=70}
 function plot:GetModel() return plotModel end
-function plot:Save(key) if key=='Level' then return baseLevel end return {} end
+function plot:Save(key) if key=='Level' then return baseLevel elseif key=='Booth' then return booth end return {} end
 modules={}
-modules['Client/MysteryStoreCmds']={Feature=function() return {Plot=function() return plot end} end}
+modules['Client/MysteryStoreCmds']={Feature=function() return {Plot=function() return plot end} end,Instance=function() return instance end}
 modules['Client/Save']={Get=function() return save end}
 modules['Client/Network']={
     Fire=function() end,
@@ -76,7 +77,14 @@ modules['Client/Network']={
             for _,r in pairs(save.Inventory.Lootbox) do if r.id==targetId then r._am=r._am+count; found=true; break end end
             if not found then save.Inventory.Lootbox['new'..tier]={id=targetId,_am=count} end
             if renameUid then save.Inventory.Lootbox[uid..'x']=record; save.Inventory.Lootbox[uid]=nil end
-        elseif command=='GL_Ascend' then baseLevel=uid end
+        elseif command=='GL_Ascend' then baseLevel=uid
+        elseif command=='BX_Hold' then held[tostring(uid)]=count
+        elseif command=='BX_Recall' then
+            local record=booth[tostring(uid)]
+            if not record then return false,'empty slot' end
+            save.Inventory.Lootbox['recalled'..uid]={id=record.Id,_am=1}
+            booth[tostring(uid)]=nil
+        end
         return true
     end,
 }
@@ -108,6 +116,20 @@ game={GetService=function(_,name)
 end}
 require=function(item) assert(modules[item.path],item.path); return modules[item.path] end
 Config={Enabled=false,UI={Enabled=false},Farming={Enabled=false},Crafting={ConfirmationTimeout=1},Selling={Enabled=false},Decor={Enabled=false},Progression={Enabled=false},Movement={Mode='Teleport'},Timing={ActionDelay=0.1,CycleDelay=0.2,RequestTimeout=1,ReplicationTimeout=1}}
+Config.BigBuyers={Enabled=false}
+Config.Selling.ProtectRarities=false
+events={}
+function emit(name,...)
+    for _,entry in ipairs(events[name] or {}) do if entry.connected then entry.fn(...) end end
+end
+modules['Client/Network'].Fired=function(name)
+    return {Connect=function(_,fn)
+        local entry={fn=fn,connected=true}
+        events[name]=events[name] or {}; table.insert(events[name],entry)
+        return {Disconnect=function() entry.connected=false end}
+    end}
+end
+workspace={GetServerTimeNow=function() return clock end}
 environment={Config=Config}; getgenv=function() return environment end
 '''
 
@@ -115,6 +137,7 @@ def setup(extra=''):
     lua=LuaRuntime(unpack_returned_tuples=True)
     lua.execute(HARNESS)
     lua.execute(extra)
+    lua.execute("if Config.Crafting.MythicalFromBaseLevel==nil then Config.Crafting.MythicalFromBaseLevel=1 end")
     lua.globals().SOURCE=SOURCE
     lua.execute("controller=assert(load(SOURCE,'main.luau'))()")
     return lua
@@ -272,7 +295,7 @@ local area={FindFirstChild=function() return zones end}
 local find=plotModel.FindFirstChild
 function plotModel:FindFirstChild(name) if name=='BreakArea' then return area end return find(self,name) end
 character.FindFirstChild=function() return {Position=position} end
-workspace={FindFirstChild=function() return nil end}
+workspace={FindFirstChild=function() return nil end,GetServerTimeNow=function() return clock end}
 '''
 test('direct farm attacks and confirmed damage counters',FARM_SETUP,r'''
 controller:Start(); tick(80)
@@ -316,6 +339,145 @@ Config.Farming.SpeedMultiplier=1
 ''',r'''
 controller:Start(); tick(60)
 assert(#calls>=7 and #calls<=9)
+''')
+
+test('base2 stops at Legendary and base3 allows Mythical',r'''
+baseLevel=2; Config.Crafting.MythicalFromBaseLevel=3
+''',r'''
+controller:Start(); tick(200)
+assert(not save.Inventory.Lootbox.new4)
+assert(save.Inventory.Lootbox.d._am>=5)
+baseLevel=3; tick(200)
+assert(save.Inventory.Lootbox.new4._am>=1)
+''')
+
+POLICY=r'''
+Config.Crafting.Enabled=false
+Config.Crafting.MythicalFromBaseLevel=3
+Config.Selling={Enabled=true,Duration=0,ProtectRarities=true,RecallHeldBoxes=true,RestoreLocksOnStop=true}
+'''
+test('sale policy preserves chain and opens Mythical from base3',POLICY,r'''
+controller:Start(); tick(60)
+assert(held['2'] and held['3'] and held['4'] and held['5'])
+baseLevel=3; tick(60)
+assert(held['2'] and held['3'] and held['4'] and held['5']==false)
+for _,call in ipairs(calls) do assert(call.command~='BX_Hold' or call.uid~=1) end
+controller:Stop(); tick(60)
+assert(not controller.RestoringLocks and not controller.RestorationError)
+for tier=2,5 do assert(not held[tostring(tier)]) end
+''')
+test('restoration respects original locks and independent changes',POLICY+r'''
+held['2']=true; held['3']=false
+''',r'''
+controller:Start(); tick(50)
+held['3']=false
+controller:Stop(); tick(50)
+assert(held['2']==true and held['3']==false and not held['4'] and not held['5'])
+''')
+test('protected boxes already on shelf are recalled, Basic stays',POLICY+r'''
+booth={['1']={Id='MysteryStore Box 1',Uid='basic'},['2']={Id='MysteryStore Box 3',Uid='epic'},['3']={Id='MysteryStore Box 5',Uid='mythic'}}
+''',r'''
+controller:Start(); tick(100)
+assert(booth['1'] and not booth['2'] and not booth['3'])
+assert(save.Inventory.Lootbox.recalled2 and save.Inventory.Lootbox.recalled3)
+''')
+test('stop waits for in-flight hold before restoring it',POLICY+r'''
+requestDelay=0.5
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Pending and #calls==1 end,50))
+assert(#calls==1); controller:Stop()
+assert(not controller:Start())
+tick(100)
+assert(#calls==2 and calls[1].count==true and calls[2].count==false)
+assert(not held['2'] and not controller.RestoringLocks and not controller.RestorationError)
+''')
+test('old session locks never written into a new instance',POLICY,r'''
+controller:Start(); tick(50)
+local previous=#calls
+instance={GetSavedValue=function() return {} end}
+controller:Stop(); tick(30)
+assert(#calls==previous and not controller.RestorationError and not controller.RestoringLocks)
+''')
+
+BUYERS=POLICY+r'''
+baseLevel=3; Config.BigBuyers={Enabled=true,ArrivalGrace=25,RetrySeconds=5,MaxWait=10}
+function notice(kind,id,basket,extra)
+    local payload={Kind=kind,Id=id,Basket=basket,Ends=clock+30}
+    for k,v in pairs(extra or {}) do payload[k]=v end
+    emit('Instancing_FireCustomFromServer','MysteryStore','MST_Order',payload)
+end
+'''
+test('buyer notices are passive while disabled and listeners disconnect',BUYERS,r'''
+notice('Post',10,{2,2,3})
+assert(#calls==0 and controller.Stats.BuyerStatus:find('Обнаружен',1,true))
+local before=controller.Stats.BuyerStatus
+controller:Destroy()
+notice('Post',11,{5})
+assert(#calls==0 and controller.Stats.BuyerStatus==before)
+''')
+test('specific basket is crafted minimally and only own claim confirms',BUYERS+r'''
+Config.Crafting.Enabled=true
+save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=55}}
+''',r'''
+notice('Post',9,{2,2,3})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,200),controller.Status)
+local merge={}
+for _,call in ipairs(calls) do if call.command=='BX_Merge' then merge[#merge+1]=call end end
+assert(#merge==2 and merge[1].count==7 and merge[2].count==1)
+assert(save.Inventory.Lootbox.a._am==20 and save.Inventory.Lootbox.new1._am==2 and save.Inventory.Lootbox.new2._am==1)
+assert(held['2']==false and held['3']==false and held['4']==true and held['5']==true)
+notice('Claim',9,nil,{Owner=99}); tick(3)
+assert(not controller.Stats.PrioritySales)
+notice('Claim',9,nil,{Owner=1}); notice('Claim',9,nil,{Owner=1})
+assert(controller.Stats.PrioritySales==1)
+assert(untilTrue(function() return held['2'] and held['3'] and held['5']==false end,50))
+controller:Stop(); tick(40)
+''')
+test('Mythical buyer below base3 is deferred and not offered',BUYERS+r'''
+baseLevel=2; save.Inventory.Lootbox={m={id='MysteryStore Box 5',_am=1}}
+''',r'''
+notice('Post',2,{5}); controller:Start(); tick(80)
+assert(held['5']==true and not controller.Stats.PrioritySales)
+assert(controller.Stats.BuyerStatus:find('отложен',1,true))
+for _,call in ipairs(calls) do assert(call.command~='BX_Merge' and not(call.command=='BX_Hold' and call.uid==5 and call.count==false)) end
+''')
+test('end and missing stock never count as a sale',BUYERS+r'''
+save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=20}}
+''',r'''
+notice('Post',4,{4}); controller:Start(); tick(60)
+assert(not controller.Stats.PrioritySales)
+assert(controller.Stats.BuyerStatus:find('не хватает',1,true))
+notice('End',4); tick(40)
+assert(not controller.Stats.PrioritySales)
+''')
+test('foreign customer ignored and own sold event confirms once',BUYERS,r'''
+emit('Instancing_FireCustomFromServer','MysteryStore','MST_Customer',{Kind='Spawn',Id='foreign',Base=99,Tier=5,Want=2})
+assert(not controller.Stats.BuyerStatus:find('Обнаружен',1,true))
+emit('Instancing_FireCustomFromServer','MysteryStore','MST_Rare',{Kind='Announce',Id='vip',Base=70,Boxes={2},ArriveAt=clock+1})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,150))
+emit('Instancing_FireCustomFromServer','MysteryStore','MST_Customer',{Kind='Leave',Id='vip',Base=99,Sold=true})
+assert(not controller.Stats.PrioritySales)
+emit('Instancing_FireCustomFromServer','MysteryStore','MST_Customer',{Kind='Leave',Id='vip',Base=70,Sold=true})
+assert(controller.Stats.PrioritySales==1)
+''')
+test('buyer expiry is not a sale and returns normal policy',BUYERS,r'''
+notice('Post',5,{2}, {Ends=clock+3}); controller:Start(); tick(90)
+assert(not controller.Stats.PrioritySales and held['2']==true and held['5']==false)
+''')
+test('notice interrupts long farm at next safe boundary',FARM_SETUP+BUYERS+r'''
+Config.Farming.Duration=60; Config.Crafting.Enabled=false
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.AttackAttempts>0 end,80))
+notice('Post',8,{2})
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,80),controller.Status)
+local attempts=controller.Stats.AttackAttempts
+tick(10); assert(controller.Stats.AttackAttempts==attempts)
+notice('Claim',8,nil,{Owner=1})
+assert(controller.Stats.PrioritySales==1)
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)
