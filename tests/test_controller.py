@@ -736,7 +736,7 @@ assert(findUI('Dashboard').BackgroundColor3.R==9/255)
 assert(findUI('Credit').Text=='Made By Renuwar')
 assert(findUI('Timer').Text=='00:00:00' and findUI('Progress').Text=='Level: 1 | Sales: 135')
 assert(findUI('Wallet').Text:find('Coins: 110.43M',1,true))
-assert(findUI('Version').Text:find('v0.1.5',1,true) and #calls==0)
+assert(findUI('Version').Text:find('v0.1.6',1,true) and #calls==0)
 findUI('HideGUI').Activated:Fire()
 assert(not findUI('Dashboard').Visible and findUI('HideGUI').Text=='Show GUI')
 assert(findUI('StartStop').Parent~=findUI('Dashboard'))
@@ -805,9 +805,9 @@ assert(not ok and tostring(why):find('An old main.luau was returned',1,true))
 ''')
 test('new loader accepts current and future compatible version markers','',r'''
 loadstring=load
-for _,version in ipairs({'0.1.5','0.1.6'}) do
+for _,version in ipairs({'0.1.6','0.1.7'}) do
     game.HttpGet=function(_,url)
-        assert(url:find('v=0.1.5&t=',1,true))
+        assert(url:find('v=0.1.6&t=',1,true))
         return '-- LocalScriptrbx\nlocal VERSION = "'..version..'"\nreturn "loaded"'
     end
     assert(assert(load(LOADER))()=='loaded')
@@ -821,7 +821,148 @@ end}
 local result
 task.spawn(function() result=assert(load(SOURCE))() end)
 tick(20)
-assert(result and result.Version=='0.1.5' and environment.LocalScriptrbx==result)
+assert(result and result.Version=='0.1.6' and environment.LocalScriptrbx==result)
+''')
+
+UPGRADE_SETUP=r'''
+Config.Crafting.Enabled=false
+Config.Progression={Enabled=true,MaxBaseLevel=5,StopAtMaxLevel=false,UpgradeCap=4}
+'''
+test('upgrade cap explains why base4 with tier4 makes no more purchases',UPGRADE_SETUP+r'''
+baseLevel=4
+for _,name in ipairs({'CoinYield','BoxDrops','PadSpeed','BoothSlots','CustomerFlow'}) do tiers['MysteryStore'..name]=4 end
+''',r'''
+controller:Start(); tick(80)
+assert((controller.Stats.UpgradePurchases or 0)==0)
+assert(controller.Stats.UpgradeTracks.CoinYield.Current==4 and controller.Stats.UpgradeTracks.CoinYield.Goal==4)
+assert(controller.Stats.UpgradeReason:find('лимит 4',1,true))
+assert(controller:GetReport():find('Upgrade CoinYield: 4/4',1,true))
+''')
+test('base4 with cap6 buys two more levels of every track',UPGRADE_SETUP+r'''
+baseLevel=4; Config.Progression.UpgradeCap=6
+for _,name in ipairs({'CoinYield','BoxDrops','PadSpeed','BoothSlots','CustomerFlow'}) do tiers['MysteryStore'..name]=4 end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.UpgradePurchases==10 end,250),controller.Stats.UpgradeReason)
+for _,name in ipairs({'CoinYield','BoxDrops','PadSpeed','BoothSlots','CustomerFlow'}) do assert(tiers['MysteryStore'..name]==6) end
+''')
+test('already max base finishes final upgrades before stopping',UPGRADE_SETUP+r'''
+baseLevel=5; Config.Progression.StopAtMaxLevel=true
+''',r'''
+controller:Start()
+assert(untilTrue(function() return not controller.Enabled end,300),controller.Status)
+assert(controller.Stats.UpgradePurchases==20 and #calls==20)
+for _,call in ipairs(calls) do assert(call.command=='Upgrade') end
+assert(controller.LastAutomaticStop.Reason:find('цели апгрейдов выполнены',1,true))
+''')
+test('max base waits for money and later completes upgrades',UPGRADE_SETUP+r'''
+baseLevel=5; Config.Progression.StopAtMaxLevel=true
+wallet=0; modules['Client/CurrencyCmds'].Get=function() return wallet end
+''',r'''
+controller:Start(); tick(50)
+assert(controller.Enabled and #calls==0 and controller.Stats.UpgradeReason:find('Не хватает монет',1,true))
+wallet=100000
+assert(untilTrue(function() return not controller.Enabled end,300))
+assert(controller.Stats.UpgradePurchases==20)
+''')
+test('expensive first upgrade does not block cheaper tracks in the same round',UPGRADE_SETUP+r'''
+Config.Progression.MaxBaseLevel=2
+wallet=10
+modules['Client/CurrencyCmds'].Get=function() return wallet end
+modules['Types/MysteryStore/Upgrades'].Price=function(track) return track=='CoinYield' and 100 or 1 end
+local purchase=modules['Client/EventUpgradeCmds'].Purchase
+modules['Client/EventUpgradeCmds'].Purchase=function(id)
+    wallet=wallet-(id=='MysteryStoreCoinYield' and 100 or 1)
+    return purchase(id)
+end
+''',r'''
+controller:Start(); tick(80)
+assert(controller.Stats.UpgradePurchases==4 and not tiers.MysteryStoreCoinYield)
+assert(tiers.MysteryStoreBoxDrops==1 and tiers.MysteryStoreCustomerFlow==1)
+assert(controller.Stats.UpgradeTracks.CoinYield.Cost==100 and controller.Stats.UpgradeReason:find('Не хватает монет',1,true))
+wallet=100
+assert(untilTrue(function() return controller.Stats.UpgradePurchases==5 end,80))
+assert(controller.Stats.UpgradePurchases==5)
+''')
+test('rejected upgrade is reported while other same-round tracks are bought',UPGRADE_SETUP+r'''
+Config.Progression.MaxBaseLevel=2
+local purchase=modules['Client/EventUpgradeCmds'].Purchase
+modules['Client/EventUpgradeCmds'].Purchase=function(id)
+    if id=='MysteryStoreCoinYield' then return false,'test purchase rejected' end
+    return purchase(id)
+end
+''',r'''
+controller:Start(); tick(100)
+assert(controller.Enabled and controller.Stats.UpgradePurchases==4)
+assert(controller.Stats.UpgradeReason:find('test purchase rejected',1,true))
+assert(tiers.MysteryStoreBoxDrops==1 and tiers.MysteryStoreCustomerFlow==1)
+''')
+test('final upgrades can be explicitly disabled',UPGRADE_SETUP+r'''
+baseLevel=5; Config.Progression.StopAtMaxLevel=true; Config.Progression.UpgradeAtMaxLevel=false
+''',r'''
+controller:Start(); tick(30)
+assert(not controller.Enabled and #calls==0)
+assert(controller.Stats.UpgradeReason:find('отключены',1,true))
+''')
+
+BAD_SALE=POLICY+r'''
+Config.Selling.BulkSaleEvery=1
+local find=plotModel.FindFirstChild
+plotModel.FindFirstChild=function(self,name) if name=='StockPad' then return nil end return find(self,name) end
+'''
+test('bulk sale movement setup error still relocks every protected tier',BAD_SALE,r'''
+controller:Start()
+assert(untilTrue(function() return (controller.Stats.RelockCount or 0)>=1 end,100),controller.Status)
+assert(controller.Enabled and held['2'] and held['3'] and held['4'])
+assert(controller.Stats.RelockCount>=1 and controller.Stats.SaleMode=='Accumulation')
+assert(controller:GetReport():find('Relock pending: false',1,true))
+''')
+test('buyer movement setup error relocks requested tier immediately',CUSTOMER+BAD_SALE+r'''
+Config.BigBuyers.WaitForCustomer=false
+''',r'''
+npc('Spawn','failed-sale',{Tier=4,Want=3}); controller:Start()
+assert(untilTrue(function() return (controller.Stats.RelockCount or 0)>=1 end,100),controller.Status)
+assert(controller.Enabled and held['2'] and held['3'] and held['4'])
+assert(controller.Stats.RelockCount>=1)
+''')
+test('failed relock is retried and diagnostics retain interrupted sale',POLICY+r'''
+Config.Selling.BulkSaleEvery=1; opened=false; failed=false
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,tier,value)
+    if command=='BX_Hold' and tier==3 and value==false then opened=true end
+    if command=='BX_Hold' and tier==3 and value==true and opened and not failed then
+        failed=true; return false,'test relock refusal'
+    end
+    return invoke(name,id,command,tier,value)
+end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return failed and (controller.Stats.RelockCount or 0)>=1 end,150),controller.Status)
+assert(controller.Enabled and held['2'] and held['3'] and held['4'])
+assert(controller.Stats.LastSaleError:find('test relock refusal',1,true))
+''')
+test('stop intentionally restores original flags instead of pretending accumulation stays active',POLICY,r'''
+controller:Start(); tick(50)
+assert(held['2'] and held['3'] and held['4'])
+controller:Stop(); tick(60)
+assert(not held['2'] and not held['3'] and not held['4'])
+assert(controller:GetReport():find('Stopped / original settings',1,true))
+''')
+
+test('buyer interrupt during bulk walking closes all tiers before requested sale',BUYERS+r'''
+Config.BigBuyers.WaitForCustomer=false
+Config.Selling.BulkSaleEvery=1
+Config.Movement={Mode='MoveTo',WalkSpeed=32,Timeout=20}
+Vector2={new=function(x,y) return {Magnitude=100} end}
+local position=setmetatable({X=0,Y=0,Z=0},{__sub=function() return {X=100,Y=0,Z=0} end})
+character.FindFirstChild=function() return {Position=position} end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Периодическая продажа',1,true) end,100),controller.Status)
+notice('Post',99,{2}); controller.Config.Movement.Mode='Teleport'
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
+assert((controller.Stats.RelockCount or 0)>=1 and not held['2'] and held['3'] and held['4'])
+assert(controller.Enabled and not controller.LastAutomaticStop)
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)

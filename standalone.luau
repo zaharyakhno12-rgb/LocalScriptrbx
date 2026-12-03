@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.5: change these settings before running.
+-- LocalScriptrbx v0.1.6: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -46,6 +46,7 @@ getgenv().Config = {
         MaxBaseLevel = 5,
         StopAtMaxLevel = true,
         UpgradeCap = 4, -- total upgrade tier cap; set 6 for targets up to 6
+        UpgradeAtMaxLevel = true, -- finish the last pre-ascension target even when the base is already at its goal
         TargetsBeforeNextLevel = {1, 2, 4, 6}, -- for base levels 1, 2, 3, 4
         UpgradeOrder = {"CoinYield", "BoxDrops", "PadSpeed", "BoothSlots", "CustomerFlow"},
     },
@@ -69,9 +70,9 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.5 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.6 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.5"
+local VERSION = "0.1.6"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
@@ -111,7 +112,7 @@ local Config = merge({
     Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true, BulkSaleEvery = 4, BulkMinimum = 1, RecallRetrySeconds = 5},
     BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90, CustomerLifetime = 90, WaitForCustomer = false, PollInterval = 0.5},
     Progression = {
-        Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4,
+        Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4, UpgradeAtMaxLevel = true,
         TargetsBeforeNextLevel = {1, 2, 4, 6},
         UpgradeOrder = {"CoinYield", "BoxDrops", "PadSpeed", "BoothSlots", "CustomerFlow"},
     },
@@ -219,6 +220,7 @@ local canFillOrder, pollCustomers
 local servingPriority = false
 local PRIORITY = "__LocalScriptrbx_Priority__"
 local lockChanges = {}
+local saleWindow, relockWindow
 local recallRetries = setmetatable({}, {__mode = "k"})
 local orders = {}
 local CANCEL = "__LocalScriptrbx_Cancelled__"
@@ -256,6 +258,8 @@ function Controller:Stop(reason, source)
     self.LastStop = {Reason = tostring(reason or "Остановлено"), Source = source or "Manual", At = os.clock()}
     if source == "Automatic" then self.LastAutomaticStop = self.LastStop end
     self.Enabled = false
+    saleWindow = nil -- Stop follows RestoreLocksOnStop; a new Start applies accumulation again.
+    self.Stats.SaleMode = Config.Selling.RestoreLocksOnStop and "Stopped / original settings" or "Stopped / keep settings"
     epoch = epoch + 1
     closeMenusNow()
     for humanoid, originalSpeed in pairs(savedWalkSpeeds) do
@@ -436,7 +440,27 @@ function Controller:GetReport()
         "Buyer payload: " .. tostring(s.LastBuyerPayload),
         "Customer polling: " .. tostring(s.CustomerPolling) .. "; error: " .. tostring(s.CustomerPollError),
         "Deferred recalls: " .. tostring(s.DeferredRecalls or 0),
+        "Upgrade reason: " .. tostring(s.UpgradeReason),
+        "Upgrade cap: " .. Config.Progression.UpgradeCap .. "; upgrade at max base: " .. tostring(Config.Progression.UpgradeAtMaxLevel),
+        "Confirmed upgrade purchases: " .. tostring(s.UpgradePurchases or 0),
+        "Sale mode: " .. tostring(s.SaleMode or "Idle") .. "; protect rarities: " .. tostring(Config.Selling.ProtectRarities),
+        "Relock pending: " .. tostring(saleWindow ~= nil) .. "; last error: " .. tostring(s.RelockError),
+        "Last interrupted sale: " .. tostring(s.LastSaleError),
     }
+    for _, track in ipairs(Config.Progression.UpgradeOrder) do
+        local item = s.UpgradeTracks and s.UpgradeTracks[track]
+        if item then lines[#lines + 1] = string.format("Upgrade %s: %s/%s; next cost=%s; coins=%s; %s", track,
+            tostring(item.Current), tostring(item.Goal), tostring(item.Cost), tostring(item.Coins), tostring(item.Reason or "")) end
+    end
+    local plot = Base.Plot()
+    local instance = Store.Instance()
+    if plot and instance and type(instance.GetSavedValue) == "function" then
+        local ok, locks = pcall(instance.GetSavedValue, instance, "BoxLocks")
+        if ok then
+            locks = type(locks) == "table" and locks or {}
+            for tier = 2, 5 do lines[#lines + 1] = "Sale lock tier" .. tier .. ": " .. tostring(locks[tostring(tier)] == true) end
+        end
+    end
     if operation then
         pcall(observeCraft, operation)
         for _, name in ipairs({"State", "PlotId", "Tier", "Uid", "Ratio", "OutputRequested", "SourceBefore", "SourceNow",
@@ -467,10 +491,15 @@ function Controller:GetDashboardData()
     if gems and self.InitialGems == nil then self.InitialGems, self.GemsBaselineAt = gems, os.clock() end
     local elapsed = math.max(0, os.clock() - createdAt)
     local measured = self.GemsBaselineAt and os.clock() - self.GemsBaselineAt or 0
+    local upgraded, goal, inspected = 0, 0, 0
+    for _, item in pairs(self.Stats.UpgradeTracks or {}) do
+        upgraded, goal, inspected = upgraded + math.min(item.Current, item.Goal), goal + item.Goal, inspected + 1
+    end
     return {Elapsed = elapsed, Coins = coins, Gems = gems,
         GemsPerMinute = gems and measured > 0 and (gems - self.InitialGems) * 60 / measured or 0,
         Level = plot and read(function() return level(plot) end),
-        Sales = plot and read(function() local stats = plot:Save("Stats"); return type(stats) == "table" and stats.Sales end)}
+        Sales = plot and read(function() local stats = plot:Save("Stats"); return type(stats) == "table" and stats.Sales end),
+        UpgradeSummary = inspected > 0 and (upgraded .. "/" .. goal) or nil}
 end
 function Controller:SetUIHidden(hidden)
     self.UIHidden = hidden == true
@@ -563,6 +592,21 @@ local function recallHeld(plot, desired, token)
             end
         end
     end
+end
+relockWindow = function(token)
+    if not saleWindow then return end
+    local window = saleWindow
+    if Base.Plot() ~= window.Plot or Store.Instance() ~= window.Instance then
+        saleWindow = nil
+        Controller.Stats.SaleMode = "Changed plot"
+        return
+    end
+    local ok, why = pcall(setSalePolicy, window.Plot, normalSalePolicy(window.Plot), token)
+    if not ok then Controller.Stats.RelockError = tostring(why); error(why, 0) end
+    saleWindow = nil
+    Controller.Stats.RelockError = nil
+    Controller.Stats.SaleMode = "Accumulation"
+    Controller.Stats.RelockCount = (Controller.Stats.RelockCount or 0) + 1
 end
 restoreLocks = function()
     if not Config.Selling.RestoreLocksOnStop or Controller.RestoringLocks or next(lockChanges) == nil then return end
@@ -1073,6 +1117,8 @@ local function sell(plot, token)
     local bulk = bulkSaleDue()
     local policy = normalSalePolicy(plot)
     if bulk then for tier = 2, 4 do policy[tier] = false end end
+    if bulk then saleWindow = {Plot = plot, Instance = Store.Instance(), Kind = "Bulk"} end
+    Controller.Stats.SaleMode = bulk and "Bulk sale" or "Accumulation / normal sale"
     setSalePolicy(plot, policy, token)
     recallHeld(plot, policy, token)
     status(bulk and "Периодическая продажа: Rare / Epic / Legendary" or "Продажа / пополнение стенда")
@@ -1087,7 +1133,7 @@ local function sell(plot, token)
         pause(0.1, token, plot)
     end
     if bulk then
-        setSalePolicy(plot, normalSalePolicy(plot), token)
+        relockWindow(token)
         recallHeld(plot, normalSalePolicy(plot), token)
     end
 end
@@ -1124,10 +1170,12 @@ local function serveOrder(plot, token)
     end
     local desired = {[2] = true, [3] = true, [4] = true, [5] = true}
     for tier in pairs(order.Needed) do desired[tier] = false end
+    saleWindow = {Plot = plot, Instance = Store.Instance(), Kind = "Buyer"}
+    Controller.Stats.SaleMode = "Buyer: " .. order.Title
     setSalePolicy(plot, desired, token)
     recallHeld(plot, desired, token)
     if order.State ~= "Pending" or order.Ends <= serverNow() then
-        setSalePolicy(plot, normalSalePolicy(plot), token)
+        relockWindow(token)
         recallHeld(plot, normalSalePolicy(plot), token)
         return true
     end
@@ -1143,7 +1191,7 @@ local function serveOrder(plot, token)
         order.NextAttempt = serverNow() + Config.BigBuyers.RetrySeconds
         Controller.Stats.BuyerStatus = "Коробки предложены; покупка не подтверждена"
     end
-    setSalePolicy(plot, normalSalePolicy(plot), token)
+    relockWindow(token)
     recallHeld(plot, normalSalePolicy(plot), token)
     return true
 end
@@ -1157,28 +1205,61 @@ end
 
 local function upgrades(plot, token, target)
     local moved = false
+    local tracks = {}
+    Controller.Stats.UpgradeTracks = tracks
+    local function inspect(track, goal)
+        local id = UpgradeTypes.Id(track)
+        local current = UpgradeCmds.GetTier(id)
+        assert(type(current) == "number" and current == current and current >= 0, "Неизвестный уровень апгрейда " .. track)
+        local coins = CurrencyCmds.Get(UpgradeTypes.CURRENCY)
+        local cost = current < goal and UpgradeTypes.Price(track, current + 1) or nil
+        local item = {Current = current, Goal = goal, Cost = cost, Coins = coins}
+        tracks[track] = item
+        return id, current, cost, coins, item
+    end
+    for _, track in ipairs(Config.Progression.UpgradeOrder) do
+        local goal = math.min(target, UpgradeTypes.MaxTier(track), math.floor(Config.Progression.UpgradeCap))
+        inspect(track, goal)
+    end
     for round = 1, target do
+        local blocked = {}
         for _, track in ipairs(Config.Progression.UpgradeOrder) do
             check(token, plot)
-            if priorityOrder(plot) then return false end
-            local id = UpgradeTypes.Id(track)
-            local current = UpgradeCmds.GetTier(id)
+            if priorityOrder(plot) then Controller.Stats.UpgradeReason = "Отложено: приоритет покупателя"; return false end
             local goal = math.min(target, UpgradeTypes.MaxTier(track), math.floor(Config.Progression.UpgradeCap))
+            local id, current, cost, coins, item = inspect(track, goal)
             if current < math.min(round, goal) then
-                local cost = UpgradeTypes.Price(track, current + 1)
-                if type(cost) ~= "number" or CurrencyCmds.Get(UpgradeTypes.CURRENCY) < cost then return false end
-                if not moved then machine(plot, UpgradeTypes.MACHINE, token); moved = true end
-                current = UpgradeCmds.GetTier(id)
-                if current < math.min(round, goal) then
+                if type(cost) ~= "number" or cost ~= cost or cost < 0 or cost == math.huge then
+                    item.Reason = "Цена недоступна"
+                elseif type(coins) ~= "number" or coins < cost then
+                    item.Reason = "Не хватает монет"
+                else
+                  if not moved then machine(plot, UpgradeTypes.MACHINE, token); moved = true end
+                  id, current, cost, coins, item = inspect(track, goal)
+                  if current < math.min(round, goal) and type(cost) == "number" and cost == cost and cost >= 0 and cost < math.huge
+                    and type(coins) == "number" and coins >= cost then
                     status("Улучшение: " .. track .. " → " .. (current + 1))
                     Controller.LastOperation = "Upgrade(" .. id .. ")"
                     local ok, why = request(function() return UpgradeCmds.Purchase(id) end, token, plot)
-                    if ok == false then status("Улучшение отклонено: " .. tostring(why)); return false end
-                    confirmed(function() return UpgradeCmds.GetTier(id) > current end, token, plot)
+                    if ok == false then item.Reason = "Отклонено: " .. tostring(why)
+                    else
+                        confirmed(function() return UpgradeCmds.GetTier(id) > current end, token, plot)
+                        Controller.Stats.UpgradePurchases = (Controller.Stats.UpgradePurchases or 0) + 1
+                        id, current, cost, coins, item = inspect(track, goal)
+                    end
+                  end
+                end
+                if item.Current < math.min(round, goal) then
+                    blocked[#blocked + 1] = track .. ": " .. (item.Reason or "Ожидаем следующий цикл")
                 end
             end
         end
+        if #blocked > 0 then
+            Controller.Stats.UpgradeReason = table.concat(blocked, "; ")
+            return false -- Still finish affordable tracks in this round; do not jump to the next one.
+        end
     end
+    Controller.Stats.UpgradeReason = "Цели выполнены: до " .. target .. " (лимит " .. Config.Progression.UpgradeCap .. ")"
     return true
 end
 
@@ -1230,12 +1311,17 @@ local function decor(plot, token)
 end
 local function progress(plot, token)
     local current = level(plot)
-    local target = math.min(Config.Progression.TargetsBeforeNextLevel[current] or 0, math.floor(Config.Progression.UpgradeCap))
+    local atMax = current >= Config.Progression.MaxBaseLevel
+    local goalLevel = atMax and math.max(1, Config.Progression.MaxBaseLevel - 1) or current
+    local target = math.min(Config.Progression.TargetsBeforeNextLevel[goalLevel] or 0, math.floor(Config.Progression.UpgradeCap))
     local ready = true
-    if Config.Progression.Enabled and current < Config.Progression.MaxBaseLevel then ready = upgrades(plot, token, target) end
+    if not Config.Progression.Enabled then Controller.Stats.UpgradeReason = "Progression.Enabled=false"
+    elseif not atMax or Config.Progression.UpgradeAtMaxLevel then ready = upgrades(plot, token, target)
+    else Controller.Stats.UpgradeReason = "Апгрейды на конечном уровне отключены" end
     local decorated = decor(plot, token)
-    if not Config.Progression.Enabled or not ready or current >= Config.Progression.MaxBaseLevel then return end
-    if Config.Decor.RequireBeforeNextLevel and not decorated then return end
+    if not Config.Progression.Enabled or not ready then return false end
+    if Config.Decor.RequireBeforeNextLevel and not decorated then return false end
+    if atMax then return true end
     local allowed, reason, _, cost = LevelButtons.CanBuy(current, current + 1)
     if not allowed then status("Следующий этаж: " .. tostring(reason)); return end
     if CurrencyCmds.Get(UpgradeTypes.CURRENCY) < cost then return end
@@ -1248,6 +1334,7 @@ local function progress(plot, token)
     if ok == false then status("Этаж отклонён: " .. tostring(why)); return end
     confirmed(function() return level(plot) > current end, token, plot)
     decor(plot, token)
+    return false -- Re-evaluate the final upgrade target after ascending.
 end
 
 local function run(token)
@@ -1258,24 +1345,20 @@ local function run(token)
             local plot = Base.Plot()
             if not plot then status("Ожидание своего участка"); pause(1, token); return end
             inventory()
+            if saleWindow then relockWindow(token) end
             if servePriority(plot, token) then return end
             local policy = normalSalePolicy(plot)
             setSalePolicy(plot, policy, token)
+            Controller.Stats.SaleMode = "Accumulation"
             recallHeld(plot, policy, token)
             if servePriority(plot, token) then return end
-            if Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
-                and Config.Progression.StopAtMaxLevel then
-                decor(plot, token)
-                Controller:Stop("Достигнут уровень базы " .. level(plot), "Automatic")
-                return
-            end
             status("Проверка прогресса")
             closeMenusNow()
-            progress(plot, token)
+            local goalsReady = progress(plot, token)
             check(token, plot)
-            if Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
+            if goalsReady and Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
                 and Config.Progression.StopAtMaxLevel then
-                Controller:Stop("Достигнут уровень базы " .. level(plot), "Automatic")
+                Controller:Stop("Достигнут уровень базы " .. level(plot) .. "; цели апгрейдов выполнены", "Automatic")
                 return
             end
             farm(plot, token)
@@ -1288,11 +1371,21 @@ local function run(token)
             if servePriority(plot, token) then return end
             sell(plot, token)
             if servePriority(plot, token) then return end
-            progress(plot, token)
+            goalsReady = progress(plot, token)
+            if goalsReady and Config.Progression.Enabled and level(plot) >= Config.Progression.MaxBaseLevel
+                and Config.Progression.StopAtMaxLevel then
+                Controller:Stop("Достигнут уровень базы " .. level(plot) .. "; цели апгрейдов выполнены", "Automatic")
+                return
+            end
             closeMenusNow()
             pause(Config.Timing.CycleDelay, token, plot)
         end)
         if not ok then
+            if saleWindow and Controller.Enabled and not Controller.Pending and token == epoch then
+                Controller.Stats.LastSaleError = tostring(err)
+                local locked, why = pcall(relockWindow, token)
+                if not locked then err = why end
+            end
             if tostring(err):find(CANCEL, 1, true) then break end
             if tostring(err) == PRIORITY then
                 failures = 0
@@ -1441,7 +1534,9 @@ if Config.UI.Enabled then
         timer.Text = string.format("%02d:%02d:%02d", math.floor(elapsed / 3600), math.floor(elapsed / 60) % 60, elapsed % 60)
         wallet.Text = "Coins: " .. short(data.Coins) .. " | Gems: " .. short(data.Gems) .. " | Gems/Min: " .. short(data.GemsPerMinute)
         progressLabel.Text = "Level: " .. tostring(data.Level or "--") .. " | Sales: " .. short(data.Sales)
+            .. (data.UpgradeSummary and " | Upgrades: " .. data.UpgradeSummary or "")
         version.Text = "v" .. VERSION .. " | Sale visits: " .. (Controller.Stats.SaleCycles or 0) .. " | Bulk: " .. (Controller.Stats.BulkSaleCycles or 0)
+            .. " | Upgrade cap: " .. Config.Progression.UpgradeCap .. " | " .. (Controller.Stats.SaleMode or "Idle")
     end
     Controller:SetUIHidden(false)
     repaint()

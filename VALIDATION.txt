@@ -1,5 +1,5 @@
-v0.1.5: 59 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+v0.1.6: 71 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
 Syntax accepted for main, loader and standalone using the Lua-compatible subset.
 Not a Roblox/Luau engine integration or visual rendering test. Live gameplay verification is pending.
-New coverage: busy shelf recall cooldown and UID replacement; unknown denial remains an error; immediate available Big Spender requests; dictionary baskets; existing customer polling and actual bubble-image tier matching; stock availability bypasses retry cooldown; walking priority; preserved automatic stop reason; dashboard opening/hide/controls/live counters; stale loader rejection and compatible future versions; reloading waits for old restoration.
-Previous43 scenarios retained.
+New coverage: cap4/cap6 diagnostics; max-base final upgrades and money wait; expensive/rejected first track does not block affordable same-round purchases; opt-out of final upgrades; relock after bulk/buyer setup errors; relock retry; intentional original locks on Stop; priority interruption during a bulk walking route.
+Previous59 scenarios retained.

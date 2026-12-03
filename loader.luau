@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.5: change these settings before running.
+-- LocalScriptrbx v0.1.6: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -46,6 +46,7 @@ getgenv().Config = {
         MaxBaseLevel = 5,
         StopAtMaxLevel = true,
         UpgradeCap = 4, -- total upgrade tier cap; set 6 for targets up to 6
+        UpgradeAtMaxLevel = true, -- finish the last pre-ascension target even when the base is already at its goal
         TargetsBeforeNextLevel = {1, 2, 4, 6}, -- for base levels 1, 2, 3, 4
         UpgradeOrder = {"CoinYield", "BoxDrops", "PadSpeed", "BoothSlots", "CustomerFlow"},
     },
@@ -70,13 +71,13 @@ getgenv().Config = {
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.5&t=" .. tostring(os.time())
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.6&t=" .. tostring(os.time())
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))
 local major, minor, patch = source:match('local VERSION = "(%d+)%.(%d+)%.(%d+)"')
 local sourceVersion = major and tonumber(major) * 1000000 + tonumber(minor) * 1000 + tonumber(patch)
-assert(sourceVersion and sourceVersion >= 1005, "An old main.luau was returned. Reload the latest loader or use standalone.luau.")
+assert(sourceVersion and sourceVersion >= 1006, "An old main.luau was returned. Reload the latest loader or use standalone.luau.")
 local run, compileError = loadstring(source)
 assert(run, compileError)
 return run()
