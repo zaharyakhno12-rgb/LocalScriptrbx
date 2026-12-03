@@ -1,0 +1,325 @@
+import sys
+from pathlib import Path
+
+from lupa.lua54 import LuaRuntime
+
+SOURCE=(Path(__file__).resolve().parents[1] / 'main.luau').read_text(encoding='utf-8')
+HARNESS=r'''
+clock=0; jobs={}; calls={}; messages={}; requestDelay=0
+os.clock=function() return clock end
+warn=function(s) messages[#messages+1]=s end
+math.clamp=function(n,a,b) return math.max(a,math.min(b,n)) end
+task={}
+task.spawn=function(fn,...)
+    local args=table.pack(...)
+    jobs[#jobs+1]={co=coroutine.create(function() fn(table.unpack(args,1,args.n)) end),at=clock}
+end
+task.wait=function(seconds) coroutine.yield(seconds or 0.05) end
+function step()
+    clock=clock+0.05
+    local count=#jobs
+    for i=1,count do
+        local job=jobs[i]
+        if not job.done and job.at<=clock then
+            local ok,delay=coroutine.resume(job.co)
+            assert(ok,delay)
+            if coroutine.status(job.co)=='dead' then job.done=true else job.at=clock+(delay or 0.05) end
+        end
+    end
+end
+function tick(n) for _=1,n do step() end end
+function untilTrue(fn,n) for _=1,n do if fn() then return true end step() end return fn() end
+function typeof(x) return type(x)=='table' and x.__type or type(x) end
+local cfmt={__mul=function(a,b) return a end}
+CFrame={new=function() return setmetatable({__type='CFrame',Position={}},cfmt) end}
+local pad={Size={Y=0},CFrame=CFrame.new()}
+function pad:IsA(class) return class=='BasePart' end
+local machines={}
+function machines:FindFirstChild(name)
+    local m={}
+    function m:FindFirstChild() return pad end
+    return m
+end
+local interactable={FindFirstChild=function() return machines end}
+plotModel={Parent=true}
+function plotModel:FindFirstChild(name)
+    if name=='Interactable' then return interactable end
+    return pad
+end
+humanoid={Health=100,WalkSpeed=16}
+function humanoid:MoveTo() end
+character={}
+function character:FindFirstChildOfClass() return humanoid end
+function character:FindFirstChild() return {Position={}} end
+function character:PivotTo() end
+player={Character=character,Name='Tester',UserId=1}
+save={Inventory={Lootbox={a={id='MysteryStore Box 1',_am=153}, b={id='MysteryStore Box 2',_am=143},c={id='MysteryStore Box 3',_am=9},d={id='MysteryStore Box 4',_am=3}}}}
+baseLevel=1; tiers={}
+plot={Id=70}
+function plot:GetModel() return plotModel end
+function plot:Save(key) if key=='Level' then return baseLevel end return {} end
+modules={}
+modules['Client/MysteryStoreCmds']={Feature=function() return {Plot=function() return plot end} end}
+modules['Client/Save']={Get=function() return save end}
+modules['Client/Network']={
+    Fire=function() end,
+    Invoke=function(name,id,command,uid,count)
+        calls[#calls+1]={command=command,uid=uid,count=count}
+        if requestDelay>0 then task.wait(requestDelay) end
+        if command=='BX_Merge' then
+            local record=save.Inventory.Lootbox[uid]
+            assert(record and record._am>=count*5,'invalid batch')
+            local tier=tonumber(record.id:match('(%d+)$'))
+            record._am=record._am-count*5
+            local targetId='MysteryStore Box '..(tier+1)
+            local found=false
+            for _,r in pairs(save.Inventory.Lootbox) do if r.id==targetId then r._am=r._am+count; found=true; break end end
+            if not found then save.Inventory.Lootbox['new'..tier]={id=targetId,_am=count} end
+            if renameUid then save.Inventory.Lootbox[uid..'x']=record; save.Inventory.Lootbox[uid]=nil end
+        elseif command=='GL_Ascend' then baseLevel=uid end
+        return true
+    end,
+}
+modules['Util/MysteryStoreCombine']={Ratio=function(tier) return tier<5 and 5 or 0 end}
+modules['Types/MysteryStore/Upgrades']={
+    ROWS={CoinYield={},BoxDrops={},PadSpeed={},BoothSlots={},CustomerFlow={}},
+    Id=function(t) return 'MysteryStore'..t end, MaxTier=function() return 10 end,
+    Price=function() return 1 end,CURRENCY='MysteryStoreCoins',MACHINE='MysteryStoreUpgradeMachine',
+}
+modules['Util/MysteryStoreButtons']={Level=function(n) return type(n)=='number' and math.clamp(math.floor(n),1,5) or 1 end,CanBuy=function() return true,nil,{},1 end,ResolvedSpot=function() return CFrame.new() end}
+modules['Types/MysteryStore/Decor']={PlinthCount=function() return 0 end}
+modules['Client/EventUpgradeCmds']={GetTier=function(id) return tiers[id] or 0 end,Purchase=function(id)
+    calls[#calls+1]={command='Upgrade',uid=id}; tiers[id]=(tiers[id] or 0)+1; return true
+end}
+modules['Client/CurrencyCmds']={Get=function() return 100000 end}
+modules['Signal']={Fire=function() end}
+modules['Client/BreakableCmds']={}
+openTab=nil; menuCloses=0
+modules['Client/TabController']={Get=function() return openTab end,CloseTab=function() openTab=nil; menuCloses=menuCloses+1 end}
+modules['Client/BreakableFrontend']={Get=function() return nil end}
+local node={}
+node.__index={WaitForChild=function(self,name) return setmetatable({path=self.path=='' and name or self.path..'/'..name},node) end}
+Library=setmetatable({path=''},node)
+local replicated={WaitForChild=function() return Library end}
+game={GetService=function(_,name)
+    if name=='Players' then return {LocalPlayer=player} end
+    if name=='ReplicatedStorage' then return replicated end
+    return {}
+end}
+require=function(item) assert(modules[item.path],item.path); return modules[item.path] end
+Config={Enabled=false,UI={Enabled=false},Farming={Enabled=false},Crafting={ConfirmationTimeout=1},Selling={Enabled=false},Decor={Enabled=false},Progression={Enabled=false},Movement={Mode='Teleport'},Timing={ActionDelay=0.1,CycleDelay=0.2,RequestTimeout=1,ReplicationTimeout=1}}
+environment={Config=Config}; getgenv=function() return environment end
+'''
+
+def setup(extra=''):
+    lua=LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(HARNESS)
+    lua.execute(extra)
+    lua.globals().SOURCE=SOURCE
+    lua.execute("controller=assert(load(SOURCE,'main.luau'))()")
+    return lua
+
+def test(name, extra, assertions):
+    lua=setup(extra)
+    lua.execute(assertions)
+    print('PASS',name)
+
+test('reserve and all recipe tiers','',r'''
+controller:Start(); tick(200)
+assert(save.Inventory.Lootbox.a._am==23)
+assert(#calls==4)
+assert(calls[1].uid=='a' and calls[1].count==26)
+assert(save.Inventory.Lootbox.new4._am==2)
+controller:Stop(); tick(5)
+local old=#calls; tick(30); assert(#calls==old)
+''')
+test('reserve across multiple stacks',"save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=3},b={id='MysteryStore Box 1',_am=153}}",r'''
+controller:Start(); tick(200)
+assert(save.Inventory.Lootbox.a._am+save.Inventory.Lootbox.b._am==21)
+assert(calls[1].uid=='b' and calls[1].count==27)
+''')
+test('fresh UID after every batch','renameUid=true; Config.Crafting={MaxPerRequest=2,MaxRequestsPerCycle=3}',r'''
+controller:Start(); tick(150)
+assert(calls[1].uid=='a' and calls[2].uid=='ax' and calls[3].uid=='axx')
+''')
+test('locked boxes never spent',"save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=153,_lk=true}}",r'''
+controller:Start(); tick(200)
+assert(#calls==0 and save.Inventory.Lootbox.a._am==153)
+''')
+test('15 Basic with reserve20 reports why no craft',"save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=15},b={id='MysteryStore Box 2',_am=3}}",r'''
+controller:Start(); tick(80)
+assert(#calls==0)
+assert(controller.Stats.CraftReason:find('Basic 15',1,true))
+assert(controller.Stats.CraftReason:find('20',1,true))
+''')
+test('machine menus close after approaching',r'''
+modules['Client/Network'].Fire=function() openTab='MysteryStoreCombineMachine' end
+''',r'''
+controller:Start(); tick(80)
+assert(menuCloses>0 and openTab==nil)
+assert(controller.Stats.CraftedBoxes>0)
+''')
+test('timeout stops without retry','requestDelay=100',r'''
+controller:Start(); tick(100)
+assert(not controller.Enabled and controller.Pending)
+assert(#calls==1 and not controller:Start())
+''')
+test('stop with in-flight request','requestDelay=2; Config.Timing.RequestTimeout=10',r'''
+controller:Start()
+assert(untilTrue(function() return #calls==1 end,100))
+controller:Stop(); tick(2)
+assert(not controller:Start())
+tick(100)
+assert(#calls==1 and not controller.Pending)
+''')
+test('upgrade order and max-base stop',"Config.Progression={Enabled=true,MaxBaseLevel=2}; Config.Crafting={Enabled=false}",r'''
+controller:Start(); tick(300)
+assert(baseLevel==2 and not controller.Enabled)
+assert(#calls==6)
+assert(calls[1].uid=='MysteryStoreCoinYield')
+assert(calls[5].uid=='MysteryStoreCustomerFlow')
+assert(calls[6].command=='GL_Ascend')
+''')
+test('missing replication confirmation stops','modules["Client/Network"].Invoke=function() calls[#calls+1]={}; return true end',r'''
+controller:Start(); tick(150)
+assert(#calls==1 and not controller.Enabled)
+''')
+test('absent saved level is base1, then buys level2',"baseLevel=nil; Config.Progression={Enabled=true,MaxBaseLevel=2}; Config.Crafting={Enabled=false}",r'''
+controller:Start(); tick(300)
+assert(baseLevel==2 and #calls==6 and not controller.Enabled)
+assert(calls[6].command=='GL_Ascend')
+''')
+test('walking speed is applied and restored on stop',r'''
+Config.Movement={Mode='MoveTo',WalkSpeed=48}
+humanoid.Parent=character
+Vector2={new=function() return {Magnitude=0} end}
+local pos=setmetatable({}, {__sub=function() return {X=0,Y=0,Z=0} end})
+character.FindFirstChild=function() return {Position=pos} end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return humanoid.WalkSpeed==48 end,100))
+controller:Stop(); tick(5)
+assert(humanoid.WalkSpeed==16)
+''')
+test('teleport arrives with no travel delay',r'''
+character.PivotTo=function() teleportedAt=clock end
+modules['Client/Network'].Fire=function() approachedAt=clock end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return approachedAt~=nil end,100))
+assert(teleportedAt==approachedAt and humanoid.WalkSpeed==16)
+''')
+test('craft confirmation tolerates new loot refilling input',r'''
+Config.Crafting={MaxRequestsPerCycle=1}
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(...)
+    local response=invoke(...)
+    save.Inventory.Lootbox.a._am=save.Inventory.Lootbox.a._am+200
+    return response
+end
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.CraftedBoxes>0 end,100))
+assert(controller.Stats.LastCraft.State=='Confirmed')
+assert(controller.Stats.LastCraft.SourceSpent<0)
+controller:Stop()
+''')
+test('uncertain craft blocks duplicates and later reconciles',r'''
+modules['Client/Network'].Invoke=function() calls[#calls+1]={}; return true end
+''',r'''
+controller:Start(); tick(100)
+assert(not controller.Enabled and controller.UnresolvedCraft and #calls==1)
+assert(not controller:Start() and #calls==1)
+local op=controller.Stats.LastCraft
+assert(op.State=='Uncertain')
+local report=controller:GetReport()
+assert(report:find('SourceBefore: 153',1,true) and report:find('OutputRequested: 26',1,true))
+save.Inventory.Lootbox.b._am=save.Inventory.Lootbox.b._am+op.OutputRequested
+save.Inventory.Lootbox.a._am=save.Inventory.Lootbox.a._am-op.OutputRequested*op.Ratio
+assert(controller:RecheckCraft())
+assert(not controller.UnresolvedCraft and #calls==1 and op.State=='Confirmed')
+''')
+
+FARM_SETUP=r'''
+Config.Farming={Enabled=true,Duration=1,ScanInterval=0.2}
+Config.Crafting={Enabled=false}
+local vecmt={__sub=function(a,b) return {X=a.X-b.X,Y=a.Y-b.Y,Z=a.Z-b.Z,Magnitude=0} end}
+local position=setmetatable({X=0,Y=0,Z=0},vecmt)
+local targetPart={Position=position}
+local target={Parent=true}
+function target:IsA() return false end
+function target:FindFirstChildWhichIsA() return targetPart end
+function target:GetAttribute(key) if key=='BreakableUID' then return 'target' end end
+local targetRecord={uid='target',health=100,modifier={Owner='Tester'}}
+modules['Client/BreakableFrontend'].Get=function(uid) if uid=='target' then return targetRecord end end
+modules['Client/BreakableCmds'].AllByInstanceAndClass=function() return {target=target} end
+local damageCallback
+modules['Client/BreakableCmds'].DamageDealt={Connect=function(_,callback)
+    damageCallback=callback; return {Disconnect=function() end}
+end}
+modules['Client/Network'].UnreliableFire=function(name,uid)
+    assert(name=='Breakables_PlayerDealDamage' and uid=='target')
+    calls[#calls+1]={command=name,uid=uid}
+    damageCallback(targetRecord,90,10,false,player)
+end
+modules['Client/MysteryStoreCmds'].Feature=function()
+    return {Plot=function() return plot end,ZoneLanding=function() return CFrame.new() end}
+end
+local zone={Size={X=50,Y=1,Z=50},CFrame={PointToObjectSpace=function(_,p) return p end}}
+function zone:IsA() return true end
+local zones={GetDescendants=function() return {zone} end}
+local area={FindFirstChild=function() return zones end}
+local find=plotModel.FindFirstChild
+function plotModel:FindFirstChild(name) if name=='BreakArea' then return area end return find(self,name) end
+character.FindFirstChild=function() return {Position=position} end
+workspace={FindFirstChild=function() return nil end}
+'''
+test('direct farm attacks and confirmed damage counters',FARM_SETUP,r'''
+controller:Start(); tick(80)
+assert(controller.Stats.Targets==1)
+assert(controller.Stats.AttackAttempts>0)
+assert(controller.Stats.AttackAttempts==controller.Stats.DamageConfirmations)
+assert(#calls==controller.Stats.AttackAttempts)
+controller:Stop(); tick(5)
+local sent=#calls; tick(20); assert(#calls==sent)
+''')
+test('farm filters targets owned by another player',FARM_SETUP+r'''
+modules['Client/BreakableFrontend'].Get=function() return {uid='target',health=100,modifier={Owner='SomeoneElse'}} end
+''',r'''
+controller:Start(); tick(80)
+assert(controller.Stats.Targets==0 and controller.Stats.AttackAttempts==0 and #calls==0)
+''')
+
+FAIR_FARM=FARM_SETUP+r'''
+Config.Timing.CycleDelay=60
+local second={Parent=true,IsA=target.IsA,FindFirstChildWhichIsA=target.FindFirstChildWhichIsA}
+function second:GetAttribute(key) if key=='BreakableUID' then return 'other' end end
+local secondRecord={uid='other',health=100,modifier={Owner='Tester'}}
+local get=modules['Client/BreakableFrontend'].Get
+modules['Client/BreakableFrontend'].Get=function(uid) if uid=='other' then return secondRecord end return get(uid) end
+modules['Client/BreakableCmds'].AllByInstanceAndClass=function() return {target=target,other=second} end
+modules['Client/Network'].UnreliableFire=function(name,uid)
+    calls[#calls+1]={command=name,uid=uid}
+    damageCallback(modules['Client/BreakableFrontend'].Get(uid),90,10,false,player)
+end
+'''
+test('all-target scheduler is fair and stays within global80 per sec',FAIR_FARM,r'''
+controller:Start(); tick(60)
+assert(#calls>=75 and #calls<=81)
+local a,b=0,0
+for _,call in ipairs(calls) do if call.uid=='target' then a=a+1 else b=b+1 end end
+assert(a>0 and b>0 and math.abs(a-b)<=1)
+assert(controller.Stats.AttackAttempts==#calls)
+''')
+test('multiplier1 retains the original8 per sec budget',FAIR_FARM+r'''
+Config.Farming.SpeedMultiplier=1
+''',r'''
+controller:Start(); tick(60)
+assert(#calls>=7 and #calls<=9)
+''')
+
+lua=LuaRuntime(unpack_returned_tuples=True)
+for path in Path(__file__).resolve().parents[1].glob('*.luau'):
+    lua.globals().SOURCE=path.read_text(encoding='utf-8')
+    lua.execute("assert(load(SOURCE))")
+    print('SYNTAX',path.name)

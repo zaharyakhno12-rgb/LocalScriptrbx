@@ -1,11 +1,14 @@
--- LocalScriptrbx v0.1.1: change these settings before running.
+-- LocalScriptrbx v0.1.2: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
+        TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
+        SpeedMultiplier = 10, -- multiplies the total client request rate, not damage
+        MaxBurst = 8, -- bounded catch-up after slow frames
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- 8 attempts/sec; game applies its own limits
+        AttackInterval = 0.125, -- base rate 8/sec; with multiplier10: target total80/sec
         ScanInterval = 1,
         MaxTargetDistance = 35,
     },
@@ -15,6 +18,7 @@ getgenv().Config = {
         ReserveByTier = {}, -- optional: {[2] = 5, [3] = 2}
         MaxPerRequest = 1000, -- client batch cap; server may reject a lower limit
         MaxRequestsPerCycle = 20,
+        ConfirmationTimeout = 20, -- wait for inventory updates after each craft
     },
     Selling = {Enabled = true, Duration = 30},
     Progression = {
@@ -33,6 +37,7 @@ getgenv().Config = {
     },
     Movement = {
         Mode = "MoveTo", -- "MoveTo" or "Teleport"; MoveTo needs a walkable route
+        WalkSpeed = 32, -- applies to walking; restored on stop
         Timeout = 20,
         ArrivalDistance = 5,
         HeightTolerance = 10,
@@ -45,7 +50,7 @@ getgenv().Config = {
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.1"
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.2"
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))

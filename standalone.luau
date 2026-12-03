@@ -1,11 +1,14 @@
--- LocalScriptrbx v0.1.1: change these settings before running.
+-- LocalScriptrbx v0.1.2: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
+        TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
+        SpeedMultiplier = 10, -- multiplies the total client request rate, not damage
+        MaxBurst = 8, -- bounded catch-up after slow frames
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- 8 attempts/sec; game applies its own limits
+        AttackInterval = 0.125, -- base rate 8/sec; with multiplier10: target total80/sec
         ScanInterval = 1,
         MaxTargetDistance = 35,
     },
@@ -15,6 +18,7 @@ getgenv().Config = {
         ReserveByTier = {}, -- optional: {[2] = 5, [3] = 2}
         MaxPerRequest = 1000, -- client batch cap; server may reject a lower limit
         MaxRequestsPerCycle = 20,
+        ConfirmationTimeout = 20, -- wait for inventory updates after each craft
     },
     Selling = {Enabled = true, Duration = 30},
     Progression = {
@@ -33,6 +37,7 @@ getgenv().Config = {
     },
     Movement = {
         Mode = "MoveTo", -- "MoveTo" or "Teleport"; MoveTo needs a walkable route
+        WalkSpeed = 32, -- applies to walking; restored on stop
         Timeout = 20,
         ArrivalDistance = 5,
         HeightTolerance = 10,
@@ -44,13 +49,15 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.1 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.2 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.1"
+local VERSION = "0.1.2"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
     if old.Pending then error("A previous server request is still pending. Wait before reloading.") end
+    if old.UnresolvedCraft and type(old.RecheckCraft) == "function" then old:RecheckCraft() end
+    if old.UnresolvedCraft then error("An earlier craft has not been reconciled. Use LocalScriptrbx:CopyReport() before reloading.") end
     old:Destroy()
 end
 
@@ -69,8 +76,9 @@ end
 
 local Config = merge({
     Enabled = false,
-    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
-    Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20},
+    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 10,
+        MaxBurst = 8, AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
+    Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20},
     Selling = {Enabled = true, Duration = 30},
     Progression = {
         Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4,
@@ -78,7 +86,7 @@ local Config = merge({
         UpgradeOrder = {"CoinYield", "BoxDrops", "PadSpeed", "BoothSlots", "CustomerFlow"},
     },
     Decor = {Enabled = true, RequireBeforeNextLevel = false, PreferredIds = {}, Purchase = false},
-    Movement = {Mode = "MoveTo", Timeout = 20, ArrivalDistance = 5, HeightTolerance = 10, Offset = 3},
+    Movement = {Mode = "MoveTo", WalkSpeed = 32, Timeout = 20, ArrivalDistance = 5, HeightTolerance = 10, Offset = 3},
     Timing = {RequestTimeout = 12, ReplicationTimeout = 8, ActionDelay = 0.5, CycleDelay = 1},
     UI = {Enabled = true, AutoCloseMenus = true, X = 24, Y = 180},
     Debug = false,
@@ -89,11 +97,14 @@ local function bounded(value, low, high, name)
 end
 bounded(Config.Farming.Duration, 0, 3600, "Farming.Duration")
 bounded(Config.Farming.AttackInterval, 0.05, 10, "Farming.AttackInterval")
+bounded(Config.Farming.SpeedMultiplier, 1, 10, "Farming.SpeedMultiplier")
+bounded(Config.Farming.MaxBurst, 1, 16, "Farming.MaxBurst")
 bounded(Config.Farming.ScanInterval, 0.2, 30, "Farming.ScanInterval")
 bounded(Config.Farming.MaxTargetDistance, 1, 200, "Farming.MaxTargetDistance")
 bounded(Config.Crafting.BasicReserve, 0, 1e12, "Crafting.BasicReserve")
 bounded(Config.Crafting.MaxPerRequest, 1, 1000, "Crafting.MaxPerRequest")
 bounded(Config.Crafting.MaxRequestsPerCycle, 1, 100, "Crafting.MaxRequestsPerCycle")
+bounded(Config.Crafting.ConfirmationTimeout, 1, 120, "Crafting.ConfirmationTimeout")
 bounded(Config.Selling.Duration, 0, 3600, "Selling.Duration")
 bounded(Config.Progression.MaxBaseLevel, 1, 5, "Progression.MaxBaseLevel")
 bounded(Config.Progression.UpgradeCap, 0, 100, "Progression.UpgradeCap")
@@ -103,6 +114,7 @@ for tier, count in pairs(Config.Crafting.ReserveByTier) do
     bounded(count, 0, 1e12, "Crafting.ReserveByTier value")
 end
 bounded(Config.Movement.Timeout, 1, 120, "Movement.Timeout")
+bounded(Config.Movement.WalkSpeed, 1, 300, "Movement.WalkSpeed")
 bounded(Config.Movement.ArrivalDistance, 1, 15, "Movement.ArrivalDistance")
 bounded(Config.Movement.HeightTolerance, 1, 30, "Movement.HeightTolerance")
 bounded(Config.Timing.RequestTimeout, 1, 120, "Timing.RequestTimeout")
@@ -111,6 +123,7 @@ bounded(Config.Timing.ActionDelay, 0.1, 30, "Timing.ActionDelay")
 bounded(Config.Timing.CycleDelay, 0.2, 60, "Timing.CycleDelay")
 assert(Config.Movement.Mode == "MoveTo" or Config.Movement.Mode == "Teleport", "Invalid Movement.Mode")
 assert(Config.Farming.AttackMode == "Remote" or Config.Farming.AttackMode == "Signal", "Invalid Farming.AttackMode")
+assert(Config.Farming.TargetMode == "All" or Config.Farming.TargetMode == "Nearest", "Invalid Farming.TargetMode")
 assert(Config.Decor.Purchase == false or type(Config.Decor.Purchase) == "function", "Decor.Purchase must be false or a function")
 
 local Players = game:GetService("Players")
@@ -154,7 +167,9 @@ local worker = false
 local gui, statusLabel, detailLabel, button
 local connections = {}
 local activeHumanoid
+local savedWalkSpeeds = setmetatable({}, {__mode = "k"})
 local recentTargets = {}
+local resolveCraft
 local CANCEL = "__LocalScriptrbx_Cancelled__"
 local function closeMenusNow()
     if not Config.UI.AutoCloseMenus then return end
@@ -170,8 +185,8 @@ end
 local function refreshDetails()
     if detailLabel then
         local s = Controller.Stats
-        detailLabel.Text = string.format("Цели: %d · атаки: %d · урон: %d\n%s",
-            s.Targets, s.AttackAttempts, s.DamageConfirmations, s.CraftReason)
+        detailLabel.Text = string.format("База: %s · цели: %d · атаки: %d · урон: %d\n%s",
+            tostring(s.BaseLevel or "?"), s.Targets, s.AttackAttempts, s.DamageConfirmations, s.CraftReason)
     end
 end
 local function status(message)
@@ -190,6 +205,10 @@ function Controller:Stop(reason)
     self.Enabled = false
     epoch = epoch + 1
     closeMenusNow()
+    for humanoid, originalSpeed in pairs(savedWalkSpeeds) do
+        pcall(function() if humanoid.Parent then humanoid.WalkSpeed = originalSpeed end end)
+        savedWalkSpeeds[humanoid] = nil
+    end
     if activeHumanoid and activeHumanoid.Parent then
         local root = activeHumanoid.Parent:FindFirstChild("HumanoidRootPart")
         if root then activeHumanoid:MoveTo(root.Position) end
@@ -302,8 +321,72 @@ local function boxes(tier)
 end
 local function level(plot)
     local value = plot:Save("Level")
-    assert(type(value) == "number" and value == value, "Уровень базы ещё не загружен")
-    return math.clamp(math.floor(value), 1, 5)
+    -- The game's Levels module treats an absent saved value as base level 1.
+    local result = LevelButtons.Level(value)
+    Controller.Stats.BaseLevel = result
+    Controller.Stats.LevelSource = value == nil and "default level 1" or "plot save"
+    return result
+end
+local function observeCraft(operation)
+    local _, sourceTotal = boxes(operation.Tier)
+    local _, outputTotal = boxes(operation.Tier + 1)
+    operation.SourceNow, operation.OutputNow = sourceTotal, outputTotal
+    operation.SourceSpent = operation.SourceBefore - sourceTotal
+    operation.OutputGained = outputTotal - operation.OutputBefore
+    -- Incoming loot can refill the input stack while a craft is being replicated.
+    -- A successful response plus the expected output is sufficient in that case.
+    local inputEvidence = operation.ServerAccepted or operation.SourceSpent >= operation.OutputRequested * operation.Ratio
+    return operation.OutputGained >= operation.OutputRequested and inputEvidence
+end
+resolveCraft = function()
+    local operation = Controller.UnresolvedCraft
+    if not operation then return true end
+    if Controller.Pending then return false end
+    local plot = Base.Plot()
+    if not plot or plot.Id ~= operation.PlotId then return false end
+    if operation.ServerRejected then
+        operation.State = "Rejected"
+        Controller.UnresolvedCraft = nil
+        return true
+    end
+    local ok, resolved = pcall(observeCraft, operation)
+    if ok and resolved then
+        operation.State = "Confirmed"
+        Controller.Stats.CraftedBoxes = Controller.Stats.CraftedBoxes + operation.OutputRequested
+        Controller.UnresolvedCraft = nil
+        return true
+    end
+    return false
+end
+function Controller:RecheckCraft()
+    return resolveCraft()
+end
+function Controller:GetReport()
+    local s, operation = self.Stats, self.Stats.LastCraft
+    local lines = {
+        "LocalScriptrbx " .. VERSION,
+        "Status: " .. self.Status,
+        "Base: " .. tostring(s.BaseLevel) .. " (" .. tostring(s.LevelSource) .. ")",
+        string.format("Targets: %d; attack attempts: %d; own damage confirmations: %d", s.Targets, s.AttackAttempts, s.DamageConfirmations),
+        "Craft: " .. s.CraftReason,
+    }
+    if operation then
+        pcall(observeCraft, operation)
+        for _, name in ipairs({"State", "PlotId", "Tier", "Uid", "Ratio", "OutputRequested", "SourceBefore", "SourceNow",
+            "OutputBefore", "OutputNow", "SourceSpent", "OutputGained", "ResponseType", "Response", "Error"}) do
+            lines[#lines + 1] = name .. ": " .. tostring(operation[name])
+        end
+    end
+    return table.concat(lines, "\n")
+end
+function Controller:CopyReport()
+    local report = self:GetReport()
+    print(report)
+    if type(setclipboard) == "function" then
+        local ok, err = pcall(setclipboard, report)
+        if not ok then warn("Clipboard: " .. tostring(err)) end
+    end
+    return report
 end
 local function partOf(instance)
     if not instance then return nil end
@@ -336,7 +419,11 @@ local function moveTo(target, token, plot)
     activeHumanoid = humanoid
     if Config.Movement.Mode == "Teleport" then
         character:PivotTo(cf)
+        check(token, plot)
+        return -- no tween, walking loop, or artificial travel delay
     else
+        if savedWalkSpeeds[humanoid] == nil then savedWalkSpeeds[humanoid] = humanoid.WalkSpeed end
+        humanoid.WalkSpeed = Config.Movement.WalkSpeed
         local deadline, nextMove = os.clock() + Config.Movement.Timeout, 0
         while true do
             check(token, plot)
@@ -388,6 +475,8 @@ local function farm(plot, token)
         return false
     end
     local deadline, nextScan, targets = os.clock() + Config.Farming.Duration, 0, {}
+    local attackInterval = Config.Farming.AttackInterval / Config.Farming.SpeedMultiplier
+    local nextAttack, cursor = os.clock(), 0
     recentTargets = {}
     while os.clock() < deadline do
         check(token, plot)
@@ -423,16 +512,30 @@ local function farm(plot, token)
             nextScan = os.clock() + Config.Farming.ScanInterval
         end
         local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-        local closest, distance = nil, Config.Farming.MaxTargetDistance
+        local closest, distance, eligible = nil, Config.Farming.MaxTargetDistance, {}
         for _, target in ipairs(targets) do
             local part = target.Parent and partOf(target)
             if part and root then
                 local delta = (part.Position - root.Position).Magnitude
-                if delta < distance then closest, distance = target, delta end
+                if delta <= Config.Farming.MaxTargetDistance then
+                    eligible[#eligible + 1] = target
+                    if delta <= distance then closest, distance = target, delta end
+                end
             end
         end
-        if closest then
-            local uid = closest:GetAttribute("BreakableUID")
+        -- One global rate budget, distributed fairly across nearby targets.
+        -- Catch-up is bounded; a slow frame cannot create an unbounded request burst.
+        local now = os.clock()
+        local due = math.min(math.floor(Config.Farming.MaxBurst), math.max(0, math.floor((now - nextAttack) / attackInterval) + 1))
+        for _ = 1, due do
+            check(token, plot)
+            local chosen = closest
+            if Config.Farming.TargetMode == "All" and #eligible > 0 then
+                cursor = cursor % #eligible + 1
+                chosen = eligible[cursor]
+            end
+            if not chosen then break end
+            local uid = chosen:GetAttribute("BreakableUID")
             local record = BreakableFrontend.Get(uid)
             local owner = record and record.modifier and record.modifier.Owner
             if record and (type(record.health) ~= "number" or record.health > 0)
@@ -441,14 +544,17 @@ local function farm(plot, token)
                 recentTargets[uid] = os.clock()
                 if Config.Farming.AttackMode == "Remote" then
                     Network.UnreliableFire("Breakables_PlayerDealDamage", uid)
-                else Signal.Fire("Shoot_Breakable", closest) end
+                else Signal.Fire("Shoot_Breakable", chosen) end
                 Controller.Stats.AttackAttempts = Controller.Stats.AttackAttempts + 1
             end
-        elseif #targets > 0 then
+        end
+        if due > 0 then nextAttack = nextAttack + due * attackInterval end
+        if not closest or nextAttack < now - attackInterval * Config.Farming.MaxBurst then nextAttack = now + attackInterval end
+        if not closest and #targets > 0 then
             status("Фарм: цели есть, но вне дистанции " .. Config.Farming.MaxTargetDistance)
         end
         refreshDetails()
-        pause(Config.Farming.AttackInterval, token, plot)
+        pause(math.min(0.05, attackInterval), token, plot)
     end
     closeMenusNow()
 end
@@ -482,24 +588,44 @@ local function craft(plot, token)
                 moved = true
                 -- Movement yields; recalculate inventory before sending anything.
             else
-                local oldAmount = chosen.amount
+                local _, oldSourceTotal = boxes(tier)
                 local _, oldOutputTotal = boxes(tier + 1)
+                local operation = {State = "Pending", PlotId = plot.Id, Tier = tier, Uid = chosen.uid, Ratio = ratio,
+                    OutputRequested = output, SourceBefore = oldSourceTotal, OutputBefore = oldOutputTotal}
+                Controller.UnresolvedCraft, Controller.Stats.LastCraft = operation, operation
                 Controller.Stats.CraftReason = string.format("Крафт: тир %d → %d, получить %d", tier, tier + 1, output)
                 status(Controller.Stats.CraftReason)
-                local ok, why = invoke(plot, "BX_Merge", token, chosen.uid, output)
                 calls = calls + 1
                 Controller.Stats.CraftRequests = Controller.Stats.CraftRequests + 1
+                local ok, why = request(function()
+                    local response = table.pack(Network.Invoke("Plots_Invoke", plot.Id, "BX_Merge", chosen.uid, output))
+                    operation.ServerAccepted = response[1] == true
+                    operation.ServerRejected = response[1] == false
+                    operation.ResponseType, operation.Response = type(response[1]), tostring(response[1])
+                    operation.Error = response[2] ~= nil and tostring(response[2]) or nil
+                    return table.unpack(response, 1, response.n)
+                end, token, plot)
                 if ok == false then
+                    operation.State, Controller.UnresolvedCraft = "Rejected", nil
                     Controller.Stats.CraftReason = "Крафт отклонён: " .. tostring(why)
                     status(Controller.Stats.CraftReason)
                     closeMenusNow()
                     return
                 end
-                confirmed(function()
-                    local record = (inventory().Lootbox or {})[chosen.uid]
-                    local _, outputTotal = boxes(tier + 1)
-                    return amount(record) <= oldAmount - output * ratio and outputTotal >= oldOutputTotal + output
-                end, token, plot)
+                local deadline = os.clock() + Config.Crafting.ConfirmationTimeout
+                while not observeCraft(operation) do
+                    check(token, plot)
+                    if os.clock() >= deadline then
+                        operation.State = "Uncertain"
+                        Controller.Stats.CraftReason = string.format("Тир %d: вход %d→%d, выход %d→%d; запрос %d",
+                            tier, operation.SourceBefore, operation.SourceNow, operation.OutputBefore, operation.OutputNow, output)
+                        Controller:Stop("Крафт не подтверждён. Скопируй отчёт; повторный запрос заблокирован.")
+                        warn(Controller:GetReport())
+                        error(CANCEL, 0)
+                    end
+                    pause(0.1, token, plot)
+                end
+                operation.State, Controller.UnresolvedCraft = "Confirmed", nil
                 produced = produced + output
                 Controller.Stats.CraftedBoxes = Controller.Stats.CraftedBoxes + output
                 closeMenusNow()
@@ -657,6 +783,10 @@ end
 function Controller:Start()
     if self.Destroyed then return false end
     if self.Pending then status("Предыдущий запрос ещё выполняется"); return false end
+    if self.UnresolvedCraft and not resolveCraft() then
+        status("Предыдущий крафт не подтверждён. Скопируй отчёт; повтор не отправлен.")
+        return false
+    end
     if worker then status("Предыдущий цикл завершается; нажми ВКЛ ещё раз"); return false end
     self.Enabled = true
     epoch = epoch + 1
@@ -681,7 +811,7 @@ if Config.UI.Enabled then
     assert(parent, "PlayerGui unavailable")
     gui.Parent = parent
     local frame = Instance.new("Frame")
-    frame.Size = UDim2.fromOffset(340, 205)
+    frame.Size = UDim2.fromOffset(340, 245)
     frame.Position = UDim2.fromOffset(Config.UI.X, Config.UI.Y)
     frame.BackgroundColor3 = Color3.fromRGB(27, 30, 40)
     frame.Parent = gui
@@ -728,6 +858,16 @@ if Config.UI.Enabled then
     button.Parent = frame
     local buttonCorner = Instance.new("UICorner")
     buttonCorner.Parent = button
+    local reportButton = Instance.new("TextButton")
+    reportButton.Size = UDim2.new(1, -24, 0, 30)
+    reportButton.Position = UDim2.fromOffset(12, 201)
+    reportButton.BackgroundColor3 = Color3.fromRGB(57, 68, 91)
+    reportButton.TextColor3 = Color3.new(1, 1, 1)
+    reportButton.Font = Enum.Font.Gotham
+    reportButton.TextSize = 12
+    reportButton.Text = "Скопировать отчёт"
+    reportButton.Parent = frame
+    connections[#connections + 1] = reportButton.Activated:Connect(function() Controller:CopyReport() end)
     connections[#connections + 1] = button.Activated:Connect(function()
         if Controller.Enabled then Controller:Stop("Остановлено") else Controller:Start() end
     end)

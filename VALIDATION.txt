@@ -1,4 +1,5 @@
-v0.1.1: 12 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+v0.1.2: 19 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
 Syntax accepted for main, loader and standalone using the Lua-compatible subset.
 Not a Roblox/Luau engine integration test. Live gameplay verification of fixes is pending.
-Scenarios: Basic reserve; multiple stacks; changing UID; locked stacks; 15 Basic with reserve20; machine menu closure; request timeout; stop with pending request; upgrade order and max-base stop; missing replication confirmation; direct attacks and own damage confirmations; exclude another player targets.
+New scenarios: absent saved level defaults to level1 and buys level2; walking speed applied and restored; teleport has no travel delay; craft confirmation with incoming loot refilling input; uncertain craft blocks duplicates and later reconciles; all-target round-robin fairness with global80/sec budget; multiplier1 keeps original8/sec.
+Previous 12 scenarios retained.
