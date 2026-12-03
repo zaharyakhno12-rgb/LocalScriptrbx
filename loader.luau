@@ -1,15 +1,15 @@
--- LocalScriptrbx v0.1.3: change these settings before running.
+-- LocalScriptrbx v0.1.4: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
         TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
-        SpeedMultiplier = 10, -- multiplies the total client request rate, not damage
-        MaxBurst = 8, -- bounded catch-up after slow frames
+        SpeedMultiplier = 20, -- total client rate: twice v0.1.3, not damage
+        MaxBurst = 16, -- bounded catch-up after slow frames
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- base rate 8/sec; with multiplier10: target total80/sec
-        ScanInterval = 1,
+        AttackInterval = 0.125, -- base rate 8/sec; with multiplier20: target total160/sec
+        ScanInterval = 0.5,
         MaxTargetDistance = 35,
     },
     Crafting = {
@@ -27,6 +27,8 @@ getgenv().Config = {
         ProtectRarities = true, -- preserve Rare/Epic/Legendary; sell Mythical from base3
         RecallHeldBoxes = true, -- return protected boxes that are already on the booth
         RestoreLocksOnStop = true, -- return only flags changed by this controller
+        BulkSaleEvery = 4, -- every fourth normal sale visit: offer Rare/Epic/Legendary; 3 also works, 0 disables
+        BulkMinimum = 1, -- try to prepare at least this many of each tier2..4 before the periodic visit
     },
     BigBuyers = {
         Enabled = true,
@@ -34,6 +36,8 @@ getgenv().Config = {
         ArrivalGrace = 25,
         RetrySeconds = 5,
         MaxWait = 90,
+        CustomerLifetime = 90, -- fallback until a customer Wait event gives the actual deadline
+        WaitForCustomer = true, -- prepare early, open requested tiers when the NPC is waiting at the counter
     },
     Progression = {
         Enabled = true,
@@ -64,7 +68,7 @@ getgenv().Config = {
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.3"
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.4"
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))

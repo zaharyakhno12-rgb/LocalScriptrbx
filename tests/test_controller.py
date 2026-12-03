@@ -118,6 +118,7 @@ require=function(item) assert(modules[item.path],item.path); return modules[item
 Config={Enabled=false,UI={Enabled=false},Farming={Enabled=false},Crafting={ConfirmationTimeout=1},Selling={Enabled=false},Decor={Enabled=false},Progression={Enabled=false},Movement={Mode='Teleport'},Timing={ActionDelay=0.1,CycleDelay=0.2,RequestTimeout=1,ReplicationTimeout=1}}
 Config.BigBuyers={Enabled=false}
 Config.Selling.ProtectRarities=false
+Config.Selling.BulkSaleEvery=0
 events={}
 function emit(name,...)
     for _,entry in ipairs(events[name] or {}) do if entry.connected then entry.fn(...) end end
@@ -315,6 +316,7 @@ assert(controller.Stats.Targets==0 and controller.Stats.AttackAttempts==0 and #c
 
 FAIR_FARM=FARM_SETUP+r'''
 Config.Timing.CycleDelay=60
+Config.Farming.SpeedMultiplier=10; Config.Farming.MaxBurst=8
 local second={Parent=true,IsA=target.IsA,FindFirstChildWhichIsA=target.FindFirstChildWhichIsA}
 function second:GetAttribute(key) if key=='BreakableUID' then return 'other' end end
 local secondRecord={uid='other',health=100,modifier={Owner='Tester'}}
@@ -354,7 +356,7 @@ assert(save.Inventory.Lootbox.new4._am>=1)
 POLICY=r'''
 Config.Crafting.Enabled=false
 Config.Crafting.MythicalFromBaseLevel=3
-Config.Selling={Enabled=true,Duration=0,ProtectRarities=true,RecallHeldBoxes=true,RestoreLocksOnStop=true}
+Config.Selling={Enabled=true,Duration=0,ProtectRarities=true,RecallHeldBoxes=true,RestoreLocksOnStop=true,BulkSaleEvery=0}
 '''
 test('sale policy preserves chain and opens Mythical from base3',POLICY,r'''
 controller:Start(); tick(60)
@@ -478,6 +480,122 @@ local attempts=controller.Stats.AttackAttempts
 tick(10); assert(controller.Stats.AttackAttempts==attempts)
 notice('Claim',8,nil,{Owner=1})
 assert(controller.Stats.PrioritySales==1)
+''')
+
+test('new160/sec scheduler stays fair with bounded bursts',FAIR_FARM+r'''
+Config.Farming.SpeedMultiplier=20; Config.Farming.MaxBurst=16
+''',r'''
+controller:Start(); tick(60)
+assert(#calls>=150 and #calls<=161,#calls)
+local a,b=0,0
+for _,call in ipairs(calls) do if call.uid=='target' then a=a+1 else b=b+1 end end
+assert(math.abs(a-b)<=1 and a>0 and b>0)
+controller:Stop(); local sent=#calls; tick(10); assert(#calls==sent)
+''')
+test('dead targets stop consuming the all-target attack budget',FAIR_FARM+r'''
+Config.Farming.SpeedMultiplier=20; Config.Farming.MaxBurst=16
+Config.Farming.Duration=2; Config.Farming.ScanInterval=30
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.AttackAttempts>0 end,80))
+tick(5); modules['Client/BreakableFrontend'].Get('target').health=0
+local before=#calls
+tick(20)
+assert(#calls-before>=150 and #calls-before<=161,#calls-before)
+for i=before+1,#calls do assert(calls[i].uid=='other') end
+''')
+
+BULK=POLICY+r'''
+Config.Selling.BulkSaleEvery=4; Config.Selling.Duration=0.6
+Config.Crafting.Enabled=true; baseLevel=2
+save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=20}, b={id='MysteryStore Box 2',_am=2},c={id='MysteryStore Box 3',_am=2},d={id='MysteryStore Box 4',_am=2}}
+'''
+test('fourth sale keeps craft stock, opens all intermediate tiers then restores',BULK,r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.SaleCycles==3 end,250))
+save.Inventory.Lootbox.b._am=7; save.Inventory.Lootbox.c._am=7; save.Inventory.Lootbox.d._am=7
+assert(untilTrue(function() return controller.Stats.BulkSaleCycles==1 end,150),controller.Status)
+assert(controller.Stats.SaleCycles==4 and not held['2'] and not held['3'] and not held['4'] and held['5'])
+for _,call in ipairs(calls) do assert(call.command~='BX_Merge') end
+assert(untilTrue(function() return held['2'] and held['3'] and held['4'] end,60))
+controller:Stop(); tick(40)
+''')
+test('bulk visit frequency3 works and Mythical gate still applies',BULK+r'''
+Config.Selling.BulkSaleEvery=3
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.BulkSaleCycles==1 end,250))
+assert(controller.Stats.SaleCycles==3 and held['5'])
+''')
+test('disabled periodic selling never opens intermediate tiers',BULK+r'''
+Config.Selling.BulkSaleEvery=0
+''',r'''
+controller:Start()
+assert(untilTrue(function() return (controller.Stats.SaleCycles or 0)>=5 end,250))
+assert(not controller.Stats.BulkSaleCycles)
+for _,call in ipairs(calls) do assert(not(call.command=='BX_Hold' and call.uid<5 and call.count==false)) end
+''')
+
+CUSTOMER=BUYERS+r'''
+function npc(kind,id,extra)
+    local data={Kind=kind,Id=id,Base=70}
+    for k,v in pairs(extra or {}) do data[k]=v end
+    emit('Instancing_FireCustomFromServer','MysteryStore','MST_Customer',data)
+end
+'''
+test('Big Spender requested tier stays held until own Wait signal',CUSTOMER,r'''
+npc('Spawn','spender',{Tier=4,Want=3})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Ждём покупателя',1,true) end,100),controller.Status)
+assert(held['2'] and held['3'] and held['4'])
+npc('Wait','spender',{Base=99,Until=clock+10}); tick(3)
+assert(held['3'])
+npc('Wait','spender',{Until=clock+10})
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,80))
+assert(held['2'] and held['3']==false and held['4'] and held['5'])
+npc('Leave','other',{Sold=true}); assert(not controller.Stats.PrioritySales)
+npc('Leave','spender',{Sold=true}); assert(controller.Stats.PrioritySales==1)
+assert(untilTrue(function() return held['3']==true and held['5']==false end,60))
+''')
+test('game WantRung resolves bubble when explicit Want is absent',CUSTOMER+r'''
+modules['Util/MysteryStoreSchedule']={WantRung=function(tier) assert(tier==4); return 4 end}
+''',r'''
+npc('Spawn','fallback',{Tier=4,WaitUntil=clock+20})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,120),controller.Status)
+assert(held['2'] and held['3'] and held['4']==false and held['5'])
+npc('Leave','fallback',{Sold=true}); assert(controller.Stats.PrioritySales==1)
+''')
+test('leaving or cleared customer does not open stock while waiting',CUSTOMER,r'''
+npc('Spawn','gone',{Tier=4,Want=3}); controller:Start()
+assert(untilTrue(function() return controller.Status:find('Ждём покупателя',1,true) end,100))
+npc('Clear',nil); tick(10)
+assert(not controller.Stats.PrioritySales and held['3'])
+for _,call in ipairs(calls) do assert(not(call.command=='BX_Hold' and call.uid==3 and call.count==false)) end
+''')
+test('customer queued again relocks stock without claiming a sale',CUSTOMER,r'''
+npc('Spawn','queued',{Tier=4,Want=3,WaitUntil=clock+20}); controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100))
+npc('Queue','queued',{Index=2})
+assert(untilTrue(function() return held['3']==true and held['5']==false end,60))
+assert(not controller.Stats.PrioritySales)
+''')
+test('unknown requested tier is not guessed',CUSTOMER,r'''
+npc('Spawn','unknown',{Tier=4}); controller:Start(); tick(50)
+assert(controller.Stats.BuyerStatus:find('нет распознанного',1,true))
+assert(held['2'] and held['3'] and held['4'])
+''')
+
+test('periodic sale prepares missing Rare Epic Legendary without spending the basket',BULK+r'''
+Config.Selling.BulkSaleEvery=1
+save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=175}}
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Stats.BulkSaleCycles==1 end,200),controller.Status)
+assert(save.Inventory.Lootbox.a._am==20)
+assert(save.Inventory.Lootbox.new1._am==1 and save.Inventory.Lootbox.new2._am==1 and save.Inventory.Lootbox.new3._am==1)
+assert(not held['2'] and not held['3'] and not held['4'] and held['5'])
+assert(not save.Inventory.Lootbox.new4)
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)

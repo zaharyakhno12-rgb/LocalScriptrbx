@@ -1,5 +1,5 @@
-v0.1.3: 32 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+v0.1.4: 43 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
 Syntax accepted for main, loader and standalone using the Lua-compatible subset.
 Not a Roblox/Luau engine integration test. Live gameplay verification is pending.
-New coverage: Mythical gate at base3; accumulation locks and restoration; recall protected shelf boxes; stop during hold; instance changes; passive notification subscription and disconnect; minimal multi-tier buyer basket; own server confirmation only; foreign customer filtering; missing stock and expiry; interrupting long farm for orders.
-Previous19 scenarios retained.
+New coverage: global160/sec fair scheduling and dead-target filtering; fourth/third sale visits and frequency0; targeted periodic stock preparation preserving the basket; customer Wait and foreign filtering; game WantRung fallback; customer Clear and Queue; no guessing unknown requests.
+Previous32 scenarios retained.

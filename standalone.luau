@@ -1,15 +1,15 @@
--- LocalScriptrbx v0.1.3: change these settings before running.
+-- LocalScriptrbx v0.1.4: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
         TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
-        SpeedMultiplier = 10, -- multiplies the total client request rate, not damage
-        MaxBurst = 8, -- bounded catch-up after slow frames
+        SpeedMultiplier = 20, -- total client rate: twice v0.1.3, not damage
+        MaxBurst = 16, -- bounded catch-up after slow frames
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- base rate 8/sec; with multiplier10: target total80/sec
-        ScanInterval = 1,
+        AttackInterval = 0.125, -- base rate 8/sec; with multiplier20: target total160/sec
+        ScanInterval = 0.5,
         MaxTargetDistance = 35,
     },
     Crafting = {
@@ -27,6 +27,8 @@ getgenv().Config = {
         ProtectRarities = true, -- preserve Rare/Epic/Legendary; sell Mythical from base3
         RecallHeldBoxes = true, -- return protected boxes that are already on the booth
         RestoreLocksOnStop = true, -- return only flags changed by this controller
+        BulkSaleEvery = 4, -- every fourth normal sale visit: offer Rare/Epic/Legendary; 3 also works, 0 disables
+        BulkMinimum = 1, -- try to prepare at least this many of each tier2..4 before the periodic visit
     },
     BigBuyers = {
         Enabled = true,
@@ -34,6 +36,8 @@ getgenv().Config = {
         ArrivalGrace = 25,
         RetrySeconds = 5,
         MaxWait = 90,
+        CustomerLifetime = 90, -- fallback until a customer Wait event gives the actual deadline
+        WaitForCustomer = true, -- prepare early, open requested tiers when the NPC is waiting at the counter
     },
     Progression = {
         Enabled = true,
@@ -63,9 +67,9 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.3 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.4 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.3"
+local VERSION = "0.1.4"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
@@ -92,11 +96,11 @@ end
 
 local Config = merge({
     Enabled = false,
-    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 10,
-        MaxBurst = 8, AttackInterval = 0.125, ScanInterval = 1, MaxTargetDistance = 35},
+    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 20,
+        MaxBurst = 16, AttackInterval = 0.125, ScanInterval = 0.5, MaxTargetDistance = 35},
     Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20, MythicalFromBaseLevel = 3},
-    Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true},
-    BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90},
+    Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true, BulkSaleEvery = 4, BulkMinimum = 1},
+    BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90, CustomerLifetime = 90, WaitForCustomer = true},
     Progression = {
         Enabled = true, MaxBaseLevel = 5, StopAtMaxLevel = true, UpgradeCap = 4,
         TargetsBeforeNextLevel = {1, 2, 4, 6},
@@ -114,7 +118,7 @@ local function bounded(value, low, high, name)
 end
 bounded(Config.Farming.Duration, 0, 3600, "Farming.Duration")
 bounded(Config.Farming.AttackInterval, 0.05, 10, "Farming.AttackInterval")
-bounded(Config.Farming.SpeedMultiplier, 1, 10, "Farming.SpeedMultiplier")
+bounded(Config.Farming.SpeedMultiplier, 1, 20, "Farming.SpeedMultiplier")
 bounded(Config.Farming.MaxBurst, 1, 16, "Farming.MaxBurst")
 bounded(Config.Farming.ScanInterval, 0.2, 30, "Farming.ScanInterval")
 bounded(Config.Farming.MaxTargetDistance, 1, 200, "Farming.MaxTargetDistance")
@@ -127,7 +131,12 @@ bounded(Config.BigBuyers.MaxPending, 1, 32, "BigBuyers.MaxPending")
 bounded(Config.BigBuyers.ArrivalGrace, 1, 120, "BigBuyers.ArrivalGrace")
 bounded(Config.BigBuyers.RetrySeconds, 1, 60, "BigBuyers.RetrySeconds")
 bounded(Config.BigBuyers.MaxWait, 1, 180, "BigBuyers.MaxWait")
+bounded(Config.BigBuyers.CustomerLifetime, 5, 180, "BigBuyers.CustomerLifetime")
 bounded(Config.Selling.Duration, 0, 3600, "Selling.Duration")
+bounded(Config.Selling.BulkSaleEvery, 0, 100, "Selling.BulkSaleEvery")
+assert(Config.Selling.BulkSaleEvery % 1 == 0, "Selling.BulkSaleEvery must be an integer")
+bounded(Config.Selling.BulkMinimum, 1, 100, "Selling.BulkMinimum")
+assert(Config.Selling.BulkMinimum % 1 == 0, "Selling.BulkMinimum must be an integer")
 bounded(Config.Progression.MaxBaseLevel, 1, 5, "Progression.MaxBaseLevel")
 bounded(Config.Progression.UpgradeCap, 0, 100, "Progression.UpgradeCap")
 for i = 1, 4 do bounded(Config.Progression.TargetsBeforeNextLevel[i], 0, 100, "Progression.TargetsBeforeNextLevel") end
@@ -398,6 +407,7 @@ function Controller:GetReport()
         "Craft: " .. s.CraftReason,
         "Buyer: " .. tostring(s.BuyerStatus or "none"),
         "Confirmed priority sales: " .. tostring(s.PrioritySales or 0),
+        "Normal sale visits: " .. tostring(s.SaleCycles or 0) .. "; bulk visits: " .. tostring(s.BulkSaleCycles or 0),
         "Restoring locks: " .. tostring(self.RestoringLocks == true),
         "Restore error: " .. tostring(self.RestorationError),
     }
@@ -569,11 +579,35 @@ local function receiveBuyer(event, payload)
         return
     end
     if existing and (payload.Kind == "End" or payload.Kind == "Leave") then existing.State = "Ended"; return end
+    if event == "MST_Customer" and payload.Kind == "Clear" then
+        for _, order in pairs(orders) do
+            if order.Customer and order.PlotId == payload.Base then order.State = "Ended" end
+        end
+        return
+    end
+    if event == "MST_Customer" and existing and payload.Kind == "Wait" then
+        existing.Ready = true
+        if type(payload.Until) == "number" and payload.Until == payload.Until and payload.Until < math.huge then
+            existing.Ends = payload.Until
+        end
+        Controller.Stats.BuyerStatus = "Покупатель у стойки: " .. existing.Title
+        refreshDetails()
+        return
+    end
+    if event == "MST_Customer" and existing and payload.Kind == "Queue" then existing.Ready = false; return end
     local list
     if event == "MST_Rare" and payload.Kind == "Announce" then list = payload.Boxes
     elseif event == "MST_Order" and payload.Kind == "Post" then list = payload.Basket
     elseif event == "MST_Customer" and payload.Kind == "Spawn" and payload.Base == plot.Id
-        and type(payload.Tier) == "number" and payload.Tier >= 4 and type(payload.Want) == "number" then list = {payload.Want}
+        and type(payload.Tier) == "number" and payload.Tier >= 4 then
+        if payload.Sold == true or payload.Missed == true then return end
+        local want = payload.Want
+        if type(want) ~= "number" then
+            -- Same fallback used by the game's customer bubble, not tier==box guessing.
+            local ok, value = pcall(function() return module("Util/MysteryStoreSchedule").WantRung(payload.Tier, payload.Want) end)
+            if ok then want = value end
+        end
+        list = {want}
     else return end
     local needed = orderCounts(list)
     if not needed then
@@ -581,7 +615,9 @@ local function receiveBuyer(event, payload)
         return
     end
     local arrive = type(payload.ArriveAt) == "number" and payload.ArriveAt or now
-    local ends = type(payload.Ends) == "number" and payload.Ends or arrive + Config.BigBuyers.ArrivalGrace
+    local customer = event == "MST_Customer"
+    local ends = type(payload.Ends) == "number" and payload.Ends or arrive + (customer and Config.BigBuyers.CustomerLifetime or Config.BigBuyers.ArrivalGrace)
+    if customer and type(payload.WaitUntil) == "number" then ends = payload.WaitUntil end
     if arrive ~= arrive or ends ~= ends or ends == math.huge or ends <= now then return end
     key = key or "announce:" .. tostring(payload.Base or plot.Id) .. ":" .. tostring(arrive)
     existing = orders[key]
@@ -592,8 +628,14 @@ local function receiveBuyer(event, payload)
     end
     if not existing and count >= Config.BigBuyers.MaxPending then return end
     orders[key] = existing or {Key = key, Needed = needed, Ends = ends, PlotId = plot.Id,
-        State = "Pending", Title = tostring(payload.Title or "Большой покупатель"), NextAttempt = 0}
+        State = "Pending", Title = tostring(payload.Title or (customer and (payload.Tier == 4 and "Big Spender" or "Celebrity") or "Большой покупатель")), NextAttempt = 0}
+    if customer then
+        orders[key].Customer = true
+        orders[key].Ready = type(payload.WaitUntil) == "number" and payload.WaitUntil > now
+        orders[key].Ends = ends
+    end
     Controller.Stats.BuyerStatus = "Обнаружен заказ: " .. orders[key].Title
+    refreshDetails()
 end
 priorityOrder = function(plot)
     if not Config.BigBuyers.Enabled then return nil end
@@ -736,7 +778,10 @@ local function farm(plot, token)
         local closest, distance, eligible = nil, Config.Farming.MaxTargetDistance, {}
         for _, target in ipairs(targets) do
             local part = target.Parent and partOf(target)
-            if part and root then
+            local record = part and BreakableFrontend.Get(target:GetAttribute("BreakableUID"))
+            local owner = record and record.modifier and record.modifier.Owner
+            if part and root and record and (type(record.health) ~= "number" or record.health > 0)
+                and (owner == nil or owner == player.Name or owner == player.UserId) then
                 local delta = (part.Position - root.Position).Magnitude
                 if delta <= Config.Farming.MaxTargetDistance then
                     eligible[#eligible + 1] = target
@@ -888,19 +933,32 @@ local function craft(plot, token, wantedCounts)
     status(Controller.Stats.CraftReason)
     closeMenusNow()
 end
+local function bulkSaleDue()
+    return Config.Selling.Enabled and Config.Selling.BulkSaleEvery > 0
+        and ((Controller.Stats.SaleCycles or 0) + 1) % Config.Selling.BulkSaleEvery == 0
+end
 local function sell(plot, token)
     if not Config.Selling.Enabled then return end
+    if priorityOrder(plot) then return end
+    local bulk = bulkSaleDue()
     local policy = normalSalePolicy(plot)
+    if bulk then for tier = 2, 4 do policy[tier] = false end end
     setSalePolicy(plot, policy, token)
     recallHeld(plot, policy, token)
-    status("Продажа / пополнение стенда")
+    status(bulk and "Периодическая продажа: Rare / Epic / Legendary" or "Продажа / пополнение стенда")
     local pad = path(model(plot), "StockPad")
     assert(pad, "Не найден StockPad; путь продажи требует проверки")
     moveTo(pad, token, plot)
+    Controller.Stats.SaleCycles = (Controller.Stats.SaleCycles or 0) + 1
+    if bulk then Controller.Stats.BulkSaleCycles = (Controller.Stats.BulkSaleCycles or 0) + 1 end
     local deadline = os.clock() + Config.Selling.Duration
     while os.clock() < deadline do
-        if priorityOrder(plot) then return end
+        if priorityOrder(plot) then break end
         pause(0.1, token, plot)
+    end
+    if bulk then
+        setSalePolicy(plot, normalSalePolicy(plot), token)
+        recallHeld(plot, normalSalePolicy(plot), token)
     end
 end
 servePriority = function(plot, token)
@@ -921,16 +979,32 @@ servePriority = function(plot, token)
             return true
         end
     end
+    if order.Customer and Config.BigBuyers.WaitForCustomer and not order.Ready then
+        status("Ждём покупателя у стойки: " .. order.Title)
+        local deadline = math.min(order.Ends, serverNow() + Config.BigBuyers.MaxWait)
+        while order.State == "Pending" and not order.Ready and serverNow() < deadline do pause(0.1, token, plot) end
+        if order.State ~= "Pending" or order.Ends <= serverNow() or not order.Ready then
+            order.NextAttempt = serverNow() + Config.BigBuyers.RetrySeconds
+            Controller.Stats.BuyerStatus = "Покупатель не дождался / не подошёл; коробки сохранены"
+            return true
+        end
+    end
     local desired = {[2] = true, [3] = true, [4] = true, [5] = true}
     for tier in pairs(order.Needed) do desired[tier] = false end
     setSalePolicy(plot, desired, token)
     recallHeld(plot, desired, token)
+    if order.State ~= "Pending" or order.Ends <= serverNow() then
+        setSalePolicy(plot, normalSalePolicy(plot), token)
+        recallHeld(plot, normalSalePolicy(plot), token)
+        return true
+    end
     status("Приоритетная продажа: " .. order.Title)
     local pad = path(model(plot), "StockPad")
     assert(pad, "Не найден StockPad для приоритетной продажи")
     moveTo(pad, token, plot)
     local deadline = math.min(order.Ends, serverNow() + Config.BigBuyers.MaxWait)
-    while order.State == "Pending" and serverNow() < deadline do pause(0.1, token, plot) end
+    while order.State == "Pending" and serverNow() < deadline
+        and (not order.Customer or not Config.BigBuyers.WaitForCustomer or order.Ready) do pause(0.1, token, plot) end
     if order.State == "Sold" then Controller.Stats.BuyerStatus = "Заказ: покупка подтверждена сервером"
     else
         order.NextAttempt = serverNow() + Config.BigBuyers.RetrySeconds
@@ -1062,7 +1136,11 @@ local function run(token)
             end
             farm(plot, token)
             if servePriority(plot, token) then return end
-            craft(plot, token)
+            if bulkSaleDue() then
+                local minimum = Config.Selling.BulkMinimum
+                craft(plot, token, {[2] = minimum, [3] = minimum, [4] = minimum})
+                Controller.Stats.CraftReason = "Сохраняем Rare/Epic/Legendary для периодической продажи"
+            else craft(plot, token) end
             if servePriority(plot, token) then return end
             sell(plot, token)
             if servePriority(plot, token) then return end
