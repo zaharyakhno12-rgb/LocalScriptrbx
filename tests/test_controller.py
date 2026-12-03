@@ -737,7 +737,7 @@ assert(findUI('Dashboard').BackgroundColor3.R==9/255)
 assert(findUI('Credit').Text=='Made By Renuwar')
 assert(findUI('Timer').Text=='00:00:00' and findUI('Progress').Text=='Level: 1 | Sales: 135')
 assert(findUI('Wallet').Text:find('Coins: 110.43M',1,true))
-assert(findUI('Version').Text:find('v0.1.7',1,true) and #calls==0)
+assert(findUI('Version').Text:find('v0.1.8',1,true) and #calls==0)
 findUI('HideGUI').Activated:Fire()
 assert(not findUI('Dashboard').Visible and findUI('HideGUI').Text=='Show GUI')
 assert(findUI('StartStop').Parent~=findUI('Dashboard'))
@@ -806,9 +806,9 @@ assert(not ok and tostring(why):find('An old main.luau was returned',1,true))
 ''')
 test('new loader accepts current and future compatible version markers','',r'''
 loadstring=load
-for _,version in ipairs({'0.1.7','0.1.8'}) do
+for _,version in ipairs({'0.1.8','0.1.9'}) do
     game.HttpGet=function(_,url)
-        assert(url:find('v=0.1.7&t=',1,true))
+        assert(url:find('v=0.1.8&t=',1,true))
         return '-- LocalScriptrbx\nlocal VERSION = "'..version..'"\nreturn "loaded"'
     end
     assert(assert(load(LOADER))()=='loaded')
@@ -822,7 +822,7 @@ end}
 local result
 task.spawn(function() result=assert(load(SOURCE))() end)
 tick(20)
-assert(result and result.Version=='0.1.7' and environment.LocalScriptrbx==result)
+assert(result and result.Version=='0.1.8' and environment.LocalScriptrbx==result)
 ''')
 
 UPGRADE_SETUP=r'''
@@ -1055,16 +1055,16 @@ modules['Client/AutoFarmCmds']={
     end,
 }
 '''
-test('native Auto Farm enables inside zone and disables at farm completion',NATIVE_FARM,r'''
+test('native Auto Farm enables once inside zone and remains on after farm completion',NATIVE_FARM,r'''
 controller:Start(); tick(80)
-assert(#afCalls==2 and afCalls[1].action=='enable' and afCalls[1].x==0 and afCalls[2].action=='disable')
-assert(not afEnabled and controller.Enabled and controller.Stats.AutoFarmStatus=='Off')
+assert(#afCalls==1 and afCalls[1].action=='enable' and afCalls[1].x==0)
+assert(afEnabled and controller.Enabled and controller.Stats.AutoFarmStatus=='On / persistent pet farm')
 ''')
 test('already enabled native Auto Farm is not redundantly enabled',NATIVE_FARM+r'''
 afEnabled=true
 ''',r'''
 controller:Start(); tick(80)
-assert(#afCalls==1 and afCalls[1].action=='disable' and not afEnabled)
+assert(#afCalls==0 and afEnabled)
 ''')
 test('native Auto Farm does not enable outside the farm zone',NATIVE_FARM+r'''
 farmPosition.X=100
@@ -1072,14 +1072,14 @@ farmPosition.X=100
 controller:Start(); tick(80)
 assert(#afCalls==0 and not afEnabled and controller.Enabled)
 ''')
-test('leaving the farm zone turns native Auto Farm off on the next check',NATIVE_FARM+r'''
+test('leaving the farm zone keeps native Auto Farm on for pets',NATIVE_FARM+r'''
 Config.Farming.Duration=10
 ''',r'''
 controller:Start()
 assert(untilTrue(function() return afEnabled end,80))
 farmPosition.X=100
-assert(untilTrue(function() return not afEnabled end,20))
-assert(#afCalls==2 and afCalls[2].action=='disable')
+tick(20)
+assert(afEnabled and #afCalls==1 and afCalls[1].action=='enable')
 ''')
 test('native enable rejection is bounded and direct clicks continue',NATIVE_FARM+r'''
 afAllowed=false; Config.Farming.Duration=2
@@ -1088,40 +1088,54 @@ controller:Start(); tick(80)
 assert(#afCalls==1 and afCalls[1].action=='enable' and not afEnabled)
 assert(controller.Enabled and controller.Stats.AttackAttempts>0)
 ''')
-test('priority buyer shuts native Auto Farm off before leaving farm',NATIVE_FARM+BUYERS+r'''
+test('priority buyer leaves native Auto Farm running for pets',NATIVE_FARM+BUYERS+r'''
 Config.Farming.Duration=60; Config.Farming.AutoFarm=true
 ''',r'''
 controller:Start()
 assert(untilTrue(function() return afEnabled end,100))
 notice('Post',177,{2})
 assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
-assert(not afEnabled and afCalls[#afCalls].action=='disable')
+assert(afEnabled and #afCalls==1 and afCalls[1].action=='enable')
 ''')
-test('stop during native enable waits then disables without a second enable',NATIVE_FARM+r'''
+test('Stop during native enable keeps the completed enable without a second call',NATIVE_FARM+r'''
 afLatency=0.5; Config.Timing.RequestTimeout=5
 ''',r'''
 controller:Start()
 assert(untilTrue(function() return #afCalls==1 end,80))
 controller:Stop(); assert(not controller:Start())
 tick(80)
-assert(not afEnabled and #afCalls==2 and afCalls[2].action=='disable')
-assert(not controller.Pending and not controller.StoppingAutoFarm and not controller.AutoFarmStopError)
+assert(afEnabled and #afCalls==1 and afCalls[1].action=='enable')
+assert(not controller.Pending)
+assert(controller:GetReport():find('Auto Farm observed enabled: true',1,true))
 ''')
 
-test('Stop disables native Auto Farm before restoring sale locks',NATIVE_FARM+POLICY+r'''
+test('Stop restores sale locks while keeping native Auto Farm enabled',NATIVE_FARM+POLICY+r'''
 afLatency=0.3; Config.Timing.RequestTimeout=5
 local invoke=modules['Client/Network'].Invoke
 modules['Client/Network'].Invoke=function(name,id,command,tier,value)
-    if command=='BX_Hold' and value==false then assert(not afEnabled and not controller.StoppingAutoFarm) end
+    if command=='BX_Hold' and value==false then assert(afEnabled) end
     return invoke(name,id,command,tier,value)
 end
 ''',r'''
 controller:Start()
 assert(untilTrue(function() return afEnabled end,150))
 controller:Stop(); tick(100)
-assert(not afEnabled and not controller.StoppingAutoFarm and not controller.RestoringLocks)
-assert(not controller.AutoFarmStopError and not controller.RestorationError)
+assert(afEnabled and not controller.RestoringLocks and not controller.RestorationError)
 for tier=2,5 do assert(not held[tostring(tier)]) end
+''')
+
+test('Destroy leaves native Auto Farm enabled and never calls Disable',NATIVE_FARM,r'''
+controller:Start()
+assert(untilTrue(function() return afEnabled end,100))
+controller:Destroy(); tick(80)
+assert(afEnabled and controller.Destroyed and #afCalls==1 and afCalls[1].action=='enable')
+''')
+test('native Auto Farm stays anchored across multiple farm cycles without Disable API',NATIVE_FARM+r'''
+Config.Timing.CycleDelay=0.2
+modules['Client/AutoFarmCmds'].Disable=nil
+''',r'''
+controller:Start(); tick(200)
+assert(controller.Enabled and afEnabled and #afCalls==1 and afCalls[1].action=='enable')
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)

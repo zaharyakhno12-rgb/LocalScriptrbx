@@ -1,6 +1,6 @@
--- LocalScriptrbx v0.1.7 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.8 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.7"
+local VERSION = "0.1.8"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
@@ -17,7 +17,6 @@ if old then
         task.wait(0.1)
     end
     assert(not old.RestorationError, "Sale-lock restoration failed: " .. tostring(old.RestorationError))
-    assert(not old.AutoFarmStopError, "Auto Farm shutdown failed: " .. tostring(old.AutoFarmStopError))
 end
 
 local function merge(base, override)
@@ -152,7 +151,7 @@ local servingPriority = false
 local PRIORITY = "__LocalScriptrbx_Priority__"
 local lockChanges = {}
 local saleWindow, relockWindow
-local moveTo, leaveStockPad, disableNativeFarm, stopNativeFarm
+local moveTo, leaveStockPad
 local autoFarmApi, nativeNextTry = nil, 0
 local farmArrival = false
 local recallRetries = setmetatable({}, {__mode = "k"})
@@ -206,7 +205,7 @@ function Controller:Stop(reason, source)
     end
     if reason then status(reason) end
     repaint()
-    if stopNativeFarm then stopNativeFarm() elseif restoreLocks then restoreLocks() end
+    if restoreLocks then restoreLocks() end
 end
 if Breakables.DamageDealt and type(Breakables.DamageDealt.Connect) == "function" then
     connections[#connections + 1] = Breakables.DamageDealt:Connect(function(record, _, damage, fromPet, sourcePlayer)
@@ -274,7 +273,7 @@ local function nativeFarmApi()
     if autoFarmApi then return autoFarmApi end
     if Controller.NativeApiRetryAt and os.clock() < Controller.NativeApiRetryAt then return nil end
     local ok, api = pcall(module, "Client/AutoFarmCmds")
-    if ok and type(api) == "table" and type(api.Enable) == "function" and type(api.Disable) == "function" and type(api.IsEnabled) == "function" then
+    if ok and type(api) == "table" and type(api.Enable) == "function" and type(api.IsEnabled) == "function" then
         autoFarmApi = api
         Controller.Stats.AutoFarmError = nil
         return api
@@ -284,53 +283,23 @@ local function nativeFarmApi()
     Controller.NativeApiRetryAt = os.clock() + 10
     return nil
 end
-disableNativeFarm = function(token, plot)
-    local api = autoFarmApi or nativeFarmApi()
-    if not api then return end
-    if api.IsEnabled() then
-        Controller.LastOperation = "AutoFarm.Disable()"
-        local disabled = request(function() api.Disable(); return not api.IsEnabled() end, token, plot)
-        assert(disabled, "Не удалось выключить Auto Farm; перемещение отложено")
-    end
-    Controller.Stats.AutoFarmStatus = "Off"
-    Controller.Stats.AutoFarmInZone = false
-end
 local function syncNativeFarm(inside, token, plot)
     if not Config.Farming.AutoFarm then return end
     Controller.Stats.AutoFarmInZone = inside
-    if not inside then disableNativeFarm(token, plot); return end
+    if not inside then return end -- Only the initial Enable needs a farm-zone position.
     local api = nativeFarmApi()
     if not api then return end
-    if api.IsEnabled() then Controller.Stats.AutoFarmStatus = "On / farm zone"; return end
+    if api.IsEnabled() then Controller.Stats.AutoFarmStatus = "On / persistent pet farm"; return end
     if os.clock() < nativeNextTry then return end
     nativeNextTry = os.clock() + Config.Farming.AutoFarmRetrySeconds
     Controller.LastOperation = "AutoFarm.Enable()"
-    local enabled = request(function() api.Enable(); return api.IsEnabled() end, token, plot)
-    Controller.Stats.AutoFarmStatus = enabled and "On / farm zone" or "Enable rejected; direct clicks continue"
+    local enabled = request(function()
+        api.Enable()
+        local on = api.IsEnabled()
+        Controller.Stats.AutoFarmStatus = on and "On / persistent pet farm" or "Enable rejected; direct clicks continue"
+        return on
+    end, token, plot)
     if enabled then Controller.Stats.AutoFarmError = nil end
-end
-stopNativeFarm = function()
-    if Controller.StoppingAutoFarm then return end
-    if not autoFarmApi then if restoreLocks then restoreLocks() end; return end
-    Controller.StoppingAutoFarm = true
-    task.spawn(function()
-        while Controller.Pending do task.wait(0.1) end
-        local ok, why = pcall(function()
-            if autoFarmApi.IsEnabled() then
-                Controller.Pending = true
-                local disabled, err = pcall(autoFarmApi.Disable)
-                Controller.Pending = false
-                assert(disabled, tostring(err))
-            end
-            assert(not autoFarmApi.IsEnabled(), "Auto Farm остался включён после остановки")
-        end)
-        Controller.Pending = false
-        Controller.StoppingAutoFarm = false
-        Controller.AutoFarmStopError = not ok and tostring(why) or nil
-        Controller.Stats.AutoFarmStatus = ok and "Off" or "Stop error"
-        Controller.Stats.AutoFarmInZone = false
-        if restoreLocks then restoreLocks() end
-    end)
 end
 local function invoke(plot, command, token, ...)
     local args = table.pack(...)
@@ -445,12 +414,16 @@ function Controller:GetReport()
         "Sale mode: " .. tostring(s.SaleMode or "Idle") .. "; protect rarities: " .. tostring(Config.Selling.ProtectRarities),
         "Relock pending: " .. tostring(saleWindow ~= nil) .. "; last error: " .. tostring(s.RelockError),
         "Last interrupted sale: " .. tostring(s.LastSaleError),
-        "Auto Farm: " .. tostring(s.AutoFarmStatus) .. "; farm phase/zone allowed: " .. tostring(s.AutoFarmInZone),
-        "Auto Farm error: " .. tostring(s.AutoFarmError or self.AutoFarmStopError) .. "; stopping: " .. tostring(self.StoppingAutoFarm == true),
+        "Auto Farm: " .. tostring(s.AutoFarmStatus) .. "; last activation-zone check: " .. tostring(s.AutoFarmInZone),
+        "Auto Farm error: " .. tostring(s.AutoFarmError) .. "; mode: keep enabled for pets",
         "Uncertain recalls: " .. tostring(s.UncertainRecalls or 0),
         "StockPad exit: " .. tostring(s.RecallExitReason),
     }
     local recall = s.LastRecall
+    if autoFarmApi then
+        local known, on = pcall(autoFarmApi.IsEnabled)
+        lines[#lines + 1] = "Auto Farm observed enabled: " .. (known and tostring(on) or "unknown")
+    end
     if recall then
         lines[#lines + 1] = string.format("Recall: state=%s slot=%s uid=%s response=%s; inventory %s -> %s; slot UID now=%s",
             tostring(recall.State), tostring(recall.Index), tostring(recall.Uid), tostring(recall.Response),
@@ -597,7 +570,6 @@ local function recallHeld(plot, desired, token)
         if tier and desired[tier] and index and index % 1 == 0 and not cooling and not awaiting then slots[#slots + 1] = {Index = index, Record = record} end
     end
     assert(#slots <= 12, "Неожиданное число слотов стенда")
-    if #slots > 0 then disableNativeFarm(token, plot) end
     if #slots > 0 and leaveStockPad and not leaveStockPad(plot, token) then return end
     for _, entry in ipairs(slots) do
         check(token, plot)
@@ -882,7 +854,6 @@ local function path(root, value)
 end
 moveTo = function(target, token, plot)
     check(token, plot)
-    if not farmArrival then disableNativeFarm(token, plot) end
     closeMenusNow()
     local cf
     if typeof(target) == "CFrame" then cf = target
@@ -972,8 +943,6 @@ local function farmLoop(plot, token)
         end
         return false
     end
-    local before = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-    if not before or not inZone(before.Position, true) then disableNativeFarm(token, plot) end
     farmArrival = true
     local arrived, why = pcall(moveTo, landing, token, plot)
     farmArrival = false
@@ -1071,7 +1040,6 @@ end
 local function farm(plot, token)
     local ok, why = pcall(farmLoop, plot, token)
     farmArrival = false
-    if Controller.Enabled and not Controller.Pending and token == epoch then disableNativeFarm(token, plot) end
     if not ok then error(why, 0) end
 end
 
@@ -1486,8 +1454,6 @@ end
 function Controller:Start()
     if self.Destroyed then return false end
     if self.Pending then status("Предыдущий запрос ещё выполняется"); return false end
-    if self.StoppingAutoFarm then status("Выключается Auto Farm"); return false end
-    if self.AutoFarmStopError then stopNativeFarm(); status("Повторное выключение Auto Farm"); return false end
     if self.RestoringLocks then status("Возвращаются исходные блокировки продаж"); return false end
     if self.RestorationError and next(lockChanges) ~= nil then restoreLocks(); return false end
     if self.UnresolvedCraft and not resolveCraft() then

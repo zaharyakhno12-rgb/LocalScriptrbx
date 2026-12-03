@@ -1,5 +1,4 @@
-v0.1.7: 84 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+v0.1.8: 86 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
 Syntax accepted for main, loader and standalone using the Lua-compatible subset.
 Not a Roblox/Luau engine integration or visual rendering test. Live gameplay verification is pending.
-New coverage: ambiguous accepted recalls do not stop or blindly replay; new UID bypasses old uncertainty; inventory confirmation with same slot UID; leave/defer StockPad before recalls; native Auto Farm enable only inside farm zone, no redundant enable, off on exit/priority/completion; rejected enable remains bounded; Stop during pending enable disables before restoring locks.
-Previous71 scenarios retained.
+Auto Farm policy corrected to the user clarification: enable once inside the farm zone and retain it across completion, zone exit, buyer visits, Stop and Destroy. No redundant enable across cycles; no Disable API required. Pending enable completes without a shutdown call and sale-lock restoration still waits for Pending. Earlier mandatory-shutdown tests were replaced with persistence assertions. Recall and upgrade regression coverage retained.
