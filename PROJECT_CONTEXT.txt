@@ -161,3 +161,33 @@ Farming.SpeedMultiplier=20, MaxBurst=16, ScanInterval=0.5: целевой общ
 вдвое выше v0.1.3. Мёртвые/чужие цели фильтруем до распределения пачки. Это не обход
 серверных ограничений и не гарантия урона. Старый конфиг с multiplier10 сохранит80/сек.
 43 mocked Lua5.4 сценария прошли. Live Roblox-проверки новой версии пока нет.
+
+
+ОБНОВЛЕНИЕ 0.1.5, 2026-12-03:
+Пользователь всё ещё запускал0.1.3, сообщил игнор Big Spender, отсутствие четвертой продажи
+и fatal BX_Recall: A customer is buying that box! Попросил полноэкранное чёрное меню
+по образцу, Made By Renuwar и Hide GUI/Start-Stop слева внизу.
+Busy-отказ теперь только откладывает слот на Selling.RecallRetrySeconds=5, не приводит
+к трём ошибкам и остановке. Uid другой коробки обходит cooldown старой. Неизвестные ошибки
+не игнорируются. Четвёртая продажа остаётся из0.1.4 и покрыта тестом совместно с busy.
+BigBuyers.WaitForCustomer=false: если коробка есть, не крафтим и не снимаем её со стенда,
+сразу открываем нужный тир и идём на StockPad. Чужие/мёртвые покупатели фильтруются.
+Обычная ходьба уступает приоритету, апгрейды уступают между подтверждёнными операциями;
+уже отправленный запрос и подтверждение крафта завершаются без дубликатов.
+PollInterval=0.5: Store.Feature("Customers").Ids/Get позволяет найти уже существующего NPC.
+Get не содержит Want, но возвращает Rig.Model: активный BillboardGui
+MysteryStoreCustomerWant/Box.Image сопоставляется с Types.MysteryStore.Boxes.Box(tier).Icon.
+Это точное сопоставление GUI-данных, не OCR и не догадка по buyerTier. При отсутствии
+модели/активного распознанного пузыря polling не придумывает заказ. События Spawn/Announce
+по-прежнему основной источник; словари/разреженные списки корзин теперь поддерживаются.
+LastAutomaticStop, LastOperation, LastBuyerEvent/Payload и polling-ошибки доступны в отчёте
+и не исчезают после ручного Stop. GUI: чёрный fullscreen, белые строки и две линии,
+таймер, реальные Coins/Gems/net GemsMin/Level/Sales, Made By Renuwar, версия и sale/bulk visits.
+Hide GUI оставляет Show GUI, Start/Stop, Copy report видимыми. UI открывается при загрузке,
+Config.Enabled=false по умолчанию. Coins=UpgradeTypes.CURRENCY; Gems=UI.GemsCurrency
+(Diamonds); Sales=plot:Save("Stats").Sales. Неизвестные показатели показывают --.
+Новый loader добавляет timestamp к Raw URL, требует VERSION>=0.1.5 и допускает будущие
+версии. Reload ждёт pending/restoration до30 секунд; не перезаписывает неизвестный крафт.
+59 сценариев Lua5.4 с имитацией API и GUI прошли. Roblox и визуальный рендер не проверены.
+Нужно просить запускать новый loader целиком и видетьv0.1.5: кнопка Start старойпанели
+не загружает обновление. Прямой передачи определённому customerId по-прежнему нет.

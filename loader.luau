@@ -1,4 +1,4 @@
--- LocalScriptrbx v0.1.4: change these settings before running.
+-- LocalScriptrbx v0.1.5: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
@@ -29,6 +29,7 @@ getgenv().Config = {
         RestoreLocksOnStop = true, -- return only flags changed by this controller
         BulkSaleEvery = 4, -- every fourth normal sale visit: offer Rare/Epic/Legendary; 3 also works, 0 disables
         BulkMinimum = 1, -- try to prepare at least this many of each tier2..4 before the periodic visit
+        RecallRetrySeconds = 5, -- a box currently being purchased is left alone, then checked later
     },
     BigBuyers = {
         Enabled = true,
@@ -37,7 +38,8 @@ getgenv().Config = {
         RetrySeconds = 5,
         MaxWait = 90,
         CustomerLifetime = 90, -- fallback until a customer Wait event gives the actual deadline
-        WaitForCustomer = true, -- prepare early, open requested tiers when the NPC is waiting at the counter
+        WaitForCustomer = false, -- open an available requested tier immediately; true opts into waiting for Wait
+        PollInterval = 0.5, -- also find existing customers through the game's public Customers API
     },
     Progression = {
         Enabled = true,
@@ -62,16 +64,19 @@ getgenv().Config = {
         Offset = 3,
     },
     Timing = {RequestTimeout = 12, ReplicationTimeout = 8, ActionDelay = 0.5, CycleDelay = 1},
-    UI = {Enabled = true, AutoCloseMenus = true, X = 24, Y = 180},
+    UI = {Enabled = true, AutoCloseMenus = true, GemsCurrency = "Diamonds"},
     Debug = false,
 }
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.4"
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.5&t=" .. tostring(os.time())
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))
+local major, minor, patch = source:match('local VERSION = "(%d+)%.(%d+)%.(%d+)"')
+local sourceVersion = major and tonumber(major) * 1000000 + tonumber(minor) * 1000 + tonumber(patch)
+assert(sourceVersion and sourceVersion >= 1005, "An old main.luau was returned. Reload the latest loader or use standalone.luau.")
 local run, compileError = loadstring(source)
 assert(run, compileError)
 return run()

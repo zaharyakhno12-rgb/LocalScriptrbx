@@ -4,6 +4,7 @@ from pathlib import Path
 from lupa.lua54 import LuaRuntime
 
 SOURCE=(Path(__file__).resolve().parents[1] / 'main.luau').read_text(encoding='utf-8')
+LOADER=(Path(__file__).resolve().parents[1] / 'loader.luau').read_text(encoding='utf-8')
 HARNESS=r'''
 clock=0; jobs={}; calls={}; messages={}; requestDelay=0
 os.clock=function() return clock end
@@ -140,6 +141,7 @@ def setup(extra=''):
     lua.execute(extra)
     lua.execute("if Config.Crafting.MythicalFromBaseLevel==nil then Config.Crafting.MythicalFromBaseLevel=1 end")
     lua.globals().SOURCE=SOURCE
+    lua.globals().LOADER=LOADER
     lua.execute("controller=assert(load(SOURCE,'main.luau'))()")
     return lua
 
@@ -537,6 +539,7 @@ for _,call in ipairs(calls) do assert(not(call.command=='BX_Hold' and call.uid<5
 ''')
 
 CUSTOMER=BUYERS+r'''
+Config.BigBuyers.WaitForCustomer=true
 function npc(kind,id,extra)
     local data={Kind=kind,Id=id,Base=70}
     for k,v in pairs(extra or {}) do data[k]=v end
@@ -563,7 +566,7 @@ modules['Util/MysteryStoreSchedule']={WantRung=function(tier) assert(tier==4); r
 npc('Spawn','fallback',{Tier=4,WaitUntil=clock+20})
 controller:Start()
 assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,120),controller.Status)
-assert(held['2'] and held['3'] and held['4']==false and held['5'])
+assert(held['2'] and held['3'] and not held['4'] and held['5'])
 npc('Leave','fallback',{Sold=true}); assert(controller.Stats.PrioritySales==1)
 ''')
 test('leaving or cleared customer does not open stock while waiting',CUSTOMER,r'''
@@ -596,6 +599,229 @@ assert(save.Inventory.Lootbox.a._am==20)
 assert(save.Inventory.Lootbox.new1._am==1 and save.Inventory.Lootbox.new2._am==1 and save.Inventory.Lootbox.new3._am==1)
 assert(not held['2'] and not held['3'] and not held['4'] and held['5'])
 assert(not save.Inventory.Lootbox.new4)
+''')
+
+BUSY=POLICY+r'''
+booth={['2']={Id='MysteryStore Box 3',Uid='busy'}}
+Config.Selling.Duration=0.2; Config.Selling.BulkSaleEvery=4
+local originalInvoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,uid,count)
+    if command=='BX_Recall' and booth[tostring(uid)] and booth[tostring(uid)].Uid=='busy' then
+        calls[#calls+1]={command=command,uid=uid,count=count,at=clock}
+        return false,'A customer is buying that box!'
+    end
+    return originalInvoke(name,id,command,uid,count)
+end
+'''
+test('busy shelf recall never stops controller or blocks fourth sale',BUSY,r'''
+controller:Start()
+assert(untilTrue(function() return (controller.Stats.BulkSaleCycles or 0)>=1 end,250),controller.Status)
+assert(controller.Enabled and controller.Stats.DeferredRecalls>=1 and not controller.LastAutomaticStop)
+local previous
+for _,call in ipairs(calls) do if call.command=='BX_Recall' then
+    if previous then assert(call.at-previous>=Config.Selling.RecallRetrySeconds-0.01) end
+    previous=call.at
+end end
+''')
+test('changed shelf UID bypasses old busy cooldown',BUSY,r'''
+controller:Start()
+assert(untilTrue(function() return (controller.Stats.DeferredRecalls or 0)==1 end,70))
+booth['2']={Id='MysteryStore Box 3',Uid='new-free'}
+assert(untilTrue(function() return booth['2']==nil end,60))
+assert(controller.Enabled and save.Inventory.Lootbox.recalled2)
+''')
+test('unexpected recall denial remains a real error',POLICY+r'''
+booth={['2']={Id='MysteryStore Box 3',Uid='denied'}}
+local invoke=modules['Client/Network'].Invoke
+modules['Client/Network'].Invoke=function(name,id,command,...)
+    if command=='BX_Recall' then return false,'Unknown contract error' end
+    return invoke(name,id,command,...)
+end
+''',r'''
+controller:Start(); tick(200)
+assert(not controller.Enabled and controller.LastAutomaticStop.Reason:find('Unknown contract error',1,true))
+''')
+test('automatic stop reason survives later manual start and stop','',r'''
+controller:Stop('diagnostic-original','Automatic')
+controller:Start(); controller:Stop('Остановлено','Manual'); tick(4)
+assert(controller.LastStop.Source=='Manual')
+assert(controller.LastAutomaticStop.Reason=='diagnostic-original')
+assert(controller:GetReport():find('diagnostic-original',1,true))
+''')
+test('available Big Spender request unlocks without Wait, craft, or recalling requested box',CUSTOMER+r'''
+Config.BigBuyers.WaitForCustomer=false; held['4']=true
+booth={['1']={Id='MysteryStore Box 4',Uid='requested'}}
+''',r'''
+npc('Spawn','immediate',{Tier=4,Want=4})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,60),controller.Status)
+assert(not held['4'] and booth['1'])
+for _,call in ipairs(calls) do assert(call.command~='BX_Merge' and call.command~='BX_Recall') end
+npc('Leave','immediate',{Sold=true}); assert(controller.Stats.PrioritySales==1)
+''')
+test('dictionary notification basket is recognized',BUYERS,r'''
+notice('Post',33,{a=2,b=3})
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,80),controller.Status)
+assert(not held['2'] and not held['3'])
+''')
+test('polling discovers an NPC that arrived before the script',CUSTOMER+r'''
+Config.BigBuyers.WaitForCustomer=false
+local feature=modules['Client/MysteryStoreCmds'].Feature
+modules['Client/MysteryStoreCmds'].Feature=function(name)
+    if name=='Customers' then return {
+        Ids=function() return {'existing'} end,
+        Get=function() return {Id='existing',Base=70,Tier=4,Want=4} end,
+    } end
+    return feature(name)
+end
+modules['Util/MysteryStoreSchedule']={WantRung=function() return 4 end}
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
+assert(controller.Stats.CustomerPolling=='active' and not held['4'])
+''')
+test('polling while disabled sends no requests and later stock interrupts farm',FARM_SETUP+BUYERS+r'''
+Config.Farming.Duration=60; Config.BigBuyers.WaitForCustomer=false
+local feature=modules['Client/MysteryStoreCmds'].Feature
+local present=false
+showCustomer=function() present=true end
+modules['Client/MysteryStoreCmds'].Feature=function(name)
+    if name=='Customers' then return {
+        Ids=function() return present and {'new'} or {} end,
+        Get=function() return {Id='new',Base=70,Tier=4,Want=4} end,
+    } end
+    return feature(name)
+end
+modules['Util/MysteryStoreSchedule']={WantRung=function() return 4 end}
+''',r'''
+tick(15); assert(#calls==0)
+controller:Start()
+assert(untilTrue(function() return controller.Stats.AttackAttempts>0 end,100))
+showCustomer()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
+assert(not held['4'])
+''')
+
+UI_SETUP=r'''
+Config.UI={Enabled=true}; nodes={}
+Color3={new=function(r,g,b) return {R=r,G=g,B=b} end,fromRGB=function(r,g,b) return {R=r/255,G=g/255,B=b/255} end}
+Vector2={new=function(x,y) return {X=x,Y=y} end}
+UDim2={new=function(xs,xo,ys,yo) return {X={Scale=xs,Offset=xo},Y={Scale=ys,Offset=yo}} end}
+UDim2.fromScale=function(x,y) return UDim2.new(x,0,y,0) end
+UDim2.fromOffset=function(x,y) return UDim2.new(0,x,0,y) end
+Enum={Font={GothamBold='GothamBold'},ZIndexBehavior={Sibling='Sibling'}}
+function signal()
+    local entries={}
+    return {Connect=function(_,fn)
+        local entry={fn=fn,active=true}; entries[#entries+1]=entry
+        return {Disconnect=function() entry.active=false end}
+    end,Fire=function() for _,entry in ipairs(entries) do if entry.active then entry.fn() end end end}
+end
+Instance={new=function(class)
+    local item={ClassName=class,Activated=signal()}
+    function item:Destroy() self.Destroyed=true end
+    nodes[#nodes+1]=item; return item
+end}
+function findUI(name) for _,node in ipairs(nodes) do if node.Name==name then return node end end end
+player.WaitForChild=function() return {} end
+local savePlot=plot.Save
+plot.Save=function(self,key) if key=='Stats' then return {Sales=135} end return savePlot(self,key) end
+gems=1000
+modules['Client/CurrencyCmds'].Get=function(id) if id=='Diamonds' then return gems else return 110430000 end end
+'''
+test('reference dashboard opens immediately and hiding preserves controls',UI_SETUP,r'''
+assert(findUI('Dashboard').Visible and findUI('Dashboard').Size.X.Scale==1)
+assert(findUI('Dashboard').BackgroundColor3.R==9/255)
+assert(findUI('Credit').Text=='Made By Renuwar')
+assert(findUI('Timer').Text=='00:00:00' and findUI('Progress').Text=='Level: 1 | Sales: 135')
+assert(findUI('Wallet').Text:find('Coins: 110.43M',1,true))
+assert(findUI('Version').Text:find('v0.1.5',1,true) and #calls==0)
+findUI('HideGUI').Activated:Fire()
+assert(not findUI('Dashboard').Visible and findUI('HideGUI').Text=='Show GUI')
+assert(findUI('StartStop').Parent~=findUI('Dashboard'))
+findUI('StartStop').Activated:Fire(); assert(controller.Enabled and findUI('StartStop').Text=='Stop')
+findUI('StartStop').Activated:Fire(); assert(not controller.Enabled and findUI('StartStop').Text=='Start')
+findUI('HideGUI').Activated:Fire(); assert(findUI('Dashboard').Visible)
+''')
+test('dashboard timer and net Gems/min use current game data',UI_SETUP,r'''
+tick(20); gems=1600
+local data=controller:GetDashboardData()
+assert(math.abs(data.GemsPerMinute-36000)<0.001 and data.Gems==1600 and data.Sales==135)
+tick(6)
+assert(findUI('Timer').Text=='00:00:01' and findUI('Wallet').Text:find('Gems: 1.60K',1,true))
+controller:Destroy(); tick(10)
+assert(findUI('LocalScriptrbx').Destroyed)
+''')
+
+test('polled bubble image resolves actual requested tier instead of buyer tier',CUSTOMER+r'''
+Config.BigBuyers.WaitForCustomer=false
+local icon={Image='asset-epic',IsA=function(_,class) return class=='ImageLabel' end}
+local bubble={Enabled=true,FindFirstChild=function(_,name) if name=='Box' then return icon end end}
+local rig={FindFirstChild=function(_,name) if name=='MysteryStoreCustomerWant' then return bubble end end}
+local feature=modules['Client/MysteryStoreCmds'].Feature
+modules['Client/MysteryStoreCmds'].Feature=function(name)
+    if name=='Customers' then return {
+        Ids=function() return {'bubble'} end,
+        Get=function() return {Id='bubble',Base=70,Tier=4,Rig=rig} end,
+    } end
+    return feature(name)
+end
+modules['Types/MysteryStore/Boxes']={Box=function(tier) return {Icon=tier==3 and 'asset-epic' or 'asset-other-'..tier} end}
+''',r'''
+controller:Start()
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,100),controller.Status)
+assert(not held['3'] and held['4'])
+''')
+test('missing stock cooldown ends as soon as needed box becomes available',CUSTOMER+r'''
+Config.BigBuyers.WaitForCustomer=false; Config.BigBuyers.RetrySeconds=60
+save.Inventory.Lootbox={a={id='MysteryStore Box 1',_am=20}}
+''',r'''
+npc('Spawn','stock',{Tier=4,Want=4}); controller:Start()
+assert(untilTrue(function() return controller.Stats.BuyerStatus:find('не хватает',1,true) end,100))
+save.Inventory.Lootbox.d={id='MysteryStore Box 4',_am=1}
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,60),controller.Status)
+assert(not held['4'])
+''')
+test('priority request interrupts an ordinary walking route without a failure',BUYERS+r'''
+Config.Movement={Mode='MoveTo',WalkSpeed=32,Timeout=20}
+Config.Progression={Enabled=true,MaxBaseLevel=5,UpgradeCap=1}
+Vector2={new=function(x,y) return {Magnitude=100} end}
+local cf=CFrame.new; CFrame.new=function(...) local v=cf(...); v.Position={X=100,Y=0,Z=0}; return v end
+local position=setmetatable({X=0,Y=0,Z=0},{__sub=function(a,b) return {X=100,Y=0,Z=0} end})
+character.FindFirstChild=function() return {Position=position} end
+''',r'''
+controller:Start(); tick(10)
+notice('Post',88,{2}); controller.Config.Movement.Mode='Teleport'
+assert(untilTrue(function() return controller.Status:find('Приоритетная продажа',1,true) end,80),controller.Status)
+assert(controller.Enabled and not controller.LastAutomaticStop)
+''')
+
+test('new loader rejects a cached old main version','',r'''
+game.HttpGet=function() return '-- LocalScriptrbx\nlocal VERSION = "0.1.3"\nreturn true' end
+loadstring=load
+local ok,why=pcall(assert(load(LOADER)))
+assert(not ok and tostring(why):find('An old main.luau was returned',1,true))
+''')
+test('new loader accepts current and future compatible version markers','',r'''
+loadstring=load
+for _,version in ipairs({'0.1.5','0.1.6'}) do
+    game.HttpGet=function(_,url)
+        assert(url:find('v=0.1.5&t=',1,true))
+        return '-- LocalScriptrbx\nlocal VERSION = "'..version..'"\nreturn "loaded"'
+    end
+    assert(assert(load(LOADER))()=='loaded')
+end
+''')
+test('reload waits for old controller lock restoration','',r'''
+environment.LocalScriptrbx={Destroy=function(self)
+    self.RestoringLocks=true
+    task.spawn(function() task.wait(0.2); self.RestoringLocks=false end)
+end}
+local result
+task.spawn(function() result=assert(load(SOURCE))() end)
+tick(20)
+assert(result and result.Version=='0.1.5' and environment.LocalScriptrbx==result)
 ''')
 
 lua=LuaRuntime(unpack_returned_tuples=True)
