@@ -268,7 +268,7 @@ assert(not controller.UnresolvedCraft and #calls==1 and op.State=='Confirmed')
 ''')
 
 FARM_SETUP=r'''
-Config.Farming={Enabled=true,Duration=1,ScanInterval=0.2}
+Config.Farming={Enabled=true,Duration=1,ScanInterval=0.2,TargetMode="All",AttackInterval=0.125}
 Config.Crafting={Enabled=false}
 local vecmt={__sub=function(a,b) return {X=a.X-b.X,Y=a.Y-b.Y,Z=a.Z-b.Z,Magnitude=0} end}
 local position=setmetatable({X=0,Y=0,Z=0},vecmt)
@@ -737,7 +737,7 @@ assert(findUI('Dashboard').BackgroundColor3.R==9/255)
 assert(findUI('Credit').Text=='Made By Renuwar')
 assert(findUI('Timer').Text=='00:00:00' and findUI('Progress').Text=='Level: 1 | Sales: 135')
 assert(findUI('Wallet').Text:find('Coins: 110.43M',1,true))
-assert(findUI('Version').Text:find('v0.1.8',1,true) and #calls==0)
+assert(findUI('Version').Text:find('v0.1.9',1,true) and #calls==0)
 findUI('HideGUI').Activated:Fire()
 assert(not findUI('Dashboard').Visible and findUI('HideGUI').Text=='Show GUI')
 assert(findUI('StartStop').Parent~=findUI('Dashboard'))
@@ -806,9 +806,9 @@ assert(not ok and tostring(why):find('An old main.luau was returned',1,true))
 ''')
 test('new loader accepts current and future compatible version markers','',r'''
 loadstring=load
-for _,version in ipairs({'0.1.8','0.1.9'}) do
+for _,version in ipairs({'0.1.9','0.1.10'}) do
     game.HttpGet=function(_,url)
-        assert(url:find('v=0.1.8&t=',1,true))
+        assert(url:find('v=0.1.9&t=',1,true))
         return '-- LocalScriptrbx\nlocal VERSION = "'..version..'"\nreturn "loaded"'
     end
     assert(assert(load(LOADER))()=='loaded')
@@ -822,7 +822,7 @@ end}
 local result
 task.spawn(function() result=assert(load(SOURCE))() end)
 tick(20)
-assert(result and result.Version=='0.1.8' and environment.LocalScriptrbx==result)
+assert(result and result.Version=='0.1.9' and environment.LocalScriptrbx==result)
 ''')
 
 UPGRADE_SETUP=r'''
@@ -1137,6 +1137,211 @@ modules['Client/AutoFarmCmds'].Disable=nil
 controller:Start(); tick(200)
 assert(controller.Enabled and afEnabled and #afCalls==1 and afCalls[1].action=='enable')
 ''')
+
+SWEEP=FARM_SETUP+r'''
+Config.Farming.TargetMode='Sweep'; Config.Farming.AttackInterval=0.05
+Config.Farming.ScanInterval=0.05; Config.Farming.Duration=3
+Config.Timing.CycleDelay=60
+sweepModels={}; sweepRecords={}; sweepListeners={}; hierarchyScans=0
+function sweepSignal(name)
+    return {Connect=function(_,fn)
+        local entry={fn=fn,connected=true,name=name}; sweepListeners[#sweepListeners+1]=entry
+        return {Disconnect=function() entry.connected=false end}
+    end}
+end
+function sweepEmit(name,object)
+    for _,entry in ipairs(sweepListeners) do if entry.connected and entry.name==name then entry.fn(object) end end
+end
+function addSweepTarget(uid,owner,hp,x,register)
+    local pos=setmetatable({X=x or 0,Y=0,Z=0},vecmt)
+    local part={Position=pos}
+    local object={Parent=true}
+    function object:IsA() return false end
+    function object:FindFirstChildWhichIsA() return part end
+    function object:GetAttribute(key) if key=='BreakableUID' then return uid end end
+    if register~=false then sweepModels[uid]=object end
+    sweepRecords[uid]={uid=uid,health=hp or 100,modifier={Owner=owner or 'Tester'}}
+    return object
+end
+for i=1,40 do addSweepTarget('s'..i) end
+modules['Client/BreakableFrontend'].Get=function(uid) return sweepRecords[uid] end
+modules['Client/BreakableCmds'].AllByInstanceAndClass=function() return sweepModels end
+modules['Client/Network'].UnreliableFire=function(name,uid)
+    calls[#calls+1]={command=name,uid=uid,at=clock}
+end
+sweepFolder={DescendantAdded=sweepSignal('add'),DescendantRemoving=sweepSignal('remove')}
+function sweepFolder:GetDescendants()
+    hierarchyScans=hierarchyScans+1
+    local result={}; for _,object in pairs(sweepModels) do result[#result+1]=object end
+    return result
+end
+workspace.FindFirstChild=function(_,name)
+    if name=='__THINGS' then return {FindFirstChild=function() return sweepFolder end} end
+end
+'''
+
+test('Sweep hits forty targets in one resume, beyond the legacy burst cap',SWEEP,r'''
+controller:Start()
+assert(untilTrue(function() return #calls>0 end,80),controller.Status)
+assert(#calls==40,#calls)
+local seen={}; for _,call in ipairs(calls) do assert(call.at==calls[1].at); seen[call.uid]=true end
+local count=0; for _ in pairs(seen) do count=count+1 end
+assert(count==40 and controller.Stats.SweepPasses==1)
+assert(controller:GetReport():find('Attack dispatch: Sweep',1,true))
+''')
+
+test('Sweep preserves the total400/sec budget with a bounded initial full pass',SWEEP,r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local first=calls[1].at; tick(20)
+assert(#calls>=360 and #calls<=440,#calls)
+assert(#calls<=40+math.ceil((clock-first)*400))
+local counts={}; for _,call in ipairs(calls) do counts[call.uid]=(counts[call.uid] or 0)+1 end
+for _,count in pairs(counts) do assert(count==#calls/40) end
+assert(hierarchyScans<=3,hierarchyScans)
+''')
+
+test('Sweep does not accumulate a request storm after a stalled frame',SWEEP,r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local before=#calls; clock=clock+1; step()
+assert(#calls-before==40,#calls-before)
+''')
+
+test('Sweep excludes dead, foreign and out-of-zone targets',SWEEP+r'''
+sweepRecords.s1.health=0; sweepRecords.s2.modifier.Owner='SomeoneElse'
+addSweepTarget('outside','Tester',100,100)
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+assert(#calls==38,#calls)
+for _,call in ipairs(calls) do assert(call.uid~='s1' and call.uid~='s2' and call.uid~='outside') end
+''')
+
+test('folder events discover a new target before the next registry scan',SWEEP+r'''
+Config.Farming.ScanInterval=30
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local object=addSweepTarget('event-only','Tester',100,0,false)
+sweepEmit('add',object)
+tick(4)
+local found=false; for _,call in ipairs(calls) do if call.uid=='event-only' then found=true end end
+assert(found and hierarchyScans==1)
+''')
+
+test('late initialized records are picked up without waiting for a hierarchy scan',SWEEP,r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local object=addSweepTarget('late','Tester',100,0,false)
+local record=sweepRecords.late; sweepRecords.late=nil; sweepEmit('add',object); step()
+sweepRecords.late=record; tick(4)
+local found=false; for _,call in ipairs(calls) do if call.uid=='late' then found=true end end
+assert(found)
+''')
+
+test('Stop interrupts a full sweep and disconnects folder listeners',SWEEP+r'''
+local send=modules['Client/Network'].UnreliableFire
+modules['Client/Network'].UnreliableFire=function(name,uid)
+    send(name,uid)
+    if #calls==7 then controller:Stop('mid sweep') end
+end
+''',r'''
+controller:Start(); tick(80)
+assert(#calls==7 and not controller.Enabled)
+for _,entry in ipairs(sweepListeners) do assert(not entry.connected) end
+''')
+
+test('removed targets stop receiving attacks even with a long registry interval',SWEEP+r'''
+Config.Farming.ScanInterval=30
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local before=#calls; sweepEmit('remove',sweepModels.s1); sweepModels.s1.Parent=false
+tick(5)
+for i=before+1,#calls do assert(calls[i].uid~='s1') end
+controller:Destroy(); tick(5)
+for _,entry in ipairs(sweepListeners) do assert(not entry.connected) end
+''')
+
+test('single-target Sweep uses bounded catch-up and stops when the target dies',SWEEP+r'''
+for i=2,40 do sweepModels['s'..i]=nil end
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local before=#calls; tick(10)
+assert(#calls-before<=160 and #calls-before>=140,#calls-before)
+sweepRecords.s1.health=0; before=#calls; tick(10); assert(#calls==before)
+''')
+
+test('Sweep honors its rate budget with a60Hz scheduler',SWEEP+r'''
+function step()
+    clock=clock+1/60
+    local count=#jobs
+    for i=1,count do
+        local job=jobs[i]
+        if not job.done and job.at<=clock then
+            local ok,delay=coroutine.resume(job.co); assert(ok,delay)
+            if coroutine.status(job.co)=='dead' then job.done=true else job.at=clock+(delay or 1/60) end
+        end
+    end
+end
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,150))
+local first=calls[1].at; tick(60)
+assert(#calls>=360 and #calls<=440,#calls)
+assert(#calls<=40+math.ceil((clock-first)*400))
+controller:Stop(); local sent=#calls; tick(10); assert(#calls==sent)
+''')
+
+test('Sweep releases listeners when farming ends normally',SWEEP+r'''
+Config.Farming.Duration=0.3
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80)); tick(20)
+assert(controller.Enabled)
+for _,entry in ipairs(sweepListeners) do assert(not entry.connected) end
+''')
+
+test('Sweep keeps Signal mode compatible with model arguments',SWEEP+r'''
+Config.Farming.AttackMode='Signal'
+modules['Signal'].Fire=function(name,object)
+    assert(name=='Shoot_Breakable' and object.Parent and type(object.GetAttribute)=='function')
+    calls[#calls+1]={uid=object:GetAttribute('BreakableUID'),at=clock}
+end
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80)); assert(#calls==40)
+''')
+
+
+test('model Owner excludes a foreign target when frontend ownership is missing',SWEEP+r'''
+sweepRecords.s1.modifier=nil
+local get=sweepModels.s1.GetAttribute
+function sweepModels.s1:GetAttribute(key) if key=='Owner' then return 'SomeoneElse' end return get(self,key) end
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+assert(#calls==39,#calls)
+for _,call in ipairs(calls) do assert(call.uid~='s1') end
+''')
+
+test('cached UID is not attacked after its model changes identity',SWEEP+r'''
+Config.Farming.ScanInterval=30
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+local before=#calls
+function sweepModels.s1:GetAttribute(key) if key=='BreakableUID' then return 'different-uid' end end
+tick(5)
+for i=before+1,#calls do assert(calls[i].uid~='s1') end
+''')
+
+test('Sweep uses the configured distance within its own farm zone',SWEEP+r'''
+Config.Farming.MaxTargetDistance=10
+local part={Position=setmetatable({X=20,Y=0,Z=0}, {__sub=function(a,b) return {Magnitude=math.abs(a.X-b.X)} end})}
+function sweepModels.s1:FindFirstChildWhichIsA() return part end
+local old=character.FindFirstChild
+function character:FindFirstChild(name)
+    local value=old(self,name)
+    value.Position=setmetatable({X=0,Y=0,Z=0}, {__sub=function(a,b) return {Magnitude=math.abs(a.X-b.X)} end})
+    return value
+end
+''',r'''
+controller:Start(); assert(untilTrue(function() return #calls>0 end,80))
+assert(#calls==39,#calls)
+for _,call in ipairs(calls) do assert(call.uid~='s1') end
+''')
+
 
 lua=LuaRuntime(unpack_returned_tuples=True)
 for path in Path(__file__).resolve().parents[1].glob('*.luau'):
