@@ -1,16 +1,16 @@
--- LocalScriptrbx v0.1.8: change these settings before running.
+-- LocalScriptrbx v0.1.9: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
-        TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
-        SpeedMultiplier = 20, -- total client rate: twice v0.1.3, not damage
-        MaxBurst = 16, -- bounded catch-up after slow frames
+        TargetMode = "Sweep", -- "Sweep": every live target per pass; "All": round-robin; "Nearest": closest
+        SpeedMultiplier = 20, -- total request budget = SpeedMultiplier / AttackInterval
+        MaxBurst = 16, -- catch-up cap; Sweep always allows one complete pass if it has enough credit
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- base rate 8/sec; with multiplier20: target total160/sec
-        ScanInterval = 0.5,
-        MaxTargetDistance = 35,
+        AttackInterval = 0.05, -- with multiplier20: target total400/sec across all targets
+        ScanInterval = 0.05, -- registry refresh; folder events also discover new objects
+        MaxTargetDistance = 200, -- own farm zone only; reduce if needed
         AutoFarm = true, -- enable native Auto Farm in the farm zone once, then leave it on for pets (including Stop)
         AutoFarmRetrySeconds = 5, -- bounded retry if the game's Enable is declined
     },
@@ -73,9 +73,9 @@ getgenv().Config = {
 }
 
 
--- LocalScriptrbx v0.1.8 -- client controller, no bundled game source.
+-- LocalScriptrbx v0.1.9 -- client controller, no bundled game source.
 -- Legacy loader marker: LocalScriptrbx v0.1.0
-local VERSION = "0.1.8"
+local VERSION = "0.1.9"
 local env = type(getgenv) == "function" and getgenv() or _G
 local old = env.LocalScriptrbx
 if old then
@@ -109,8 +109,8 @@ end
 
 local Config = merge({
     Enabled = false,
-    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "All", SpeedMultiplier = 20,
-        MaxBurst = 16, AttackInterval = 0.125, ScanInterval = 0.5, MaxTargetDistance = 35, AutoFarm = true, AutoFarmRetrySeconds = 5},
+    Farming = {Enabled = true, Duration = 60, AttackMode = "Remote", TargetMode = "Sweep", SpeedMultiplier = 20,
+        MaxBurst = 16, AttackInterval = 0.05, ScanInterval = 0.05, MaxTargetDistance = 200, AutoFarm = true, AutoFarmRetrySeconds = 5},
     Crafting = {Enabled = true, BasicReserve = 20, ReserveByTier = {}, MaxPerRequest = 1000, MaxRequestsPerCycle = 20, ConfirmationTimeout = 20, MythicalFromBaseLevel = 3},
     Selling = {Enabled = true, Duration = 30, ProtectRarities = true, RecallHeldBoxes = true, RestoreLocksOnStop = true, BulkSaleEvery = 4, BulkMinimum = 1, RecallRetrySeconds = 5, RecallConfirmationTimeout = 2},
     BigBuyers = {Enabled = true, MaxPending = 16, ArrivalGrace = 25, RetrySeconds = 5, MaxWait = 90, CustomerLifetime = 90, WaitForCustomer = false, PollInterval = 0.5},
@@ -133,7 +133,7 @@ bounded(Config.Farming.Duration, 0, 3600, "Farming.Duration")
 bounded(Config.Farming.AttackInterval, 0.05, 10, "Farming.AttackInterval")
 bounded(Config.Farming.SpeedMultiplier, 1, 20, "Farming.SpeedMultiplier")
 bounded(Config.Farming.MaxBurst, 1, 16, "Farming.MaxBurst")
-bounded(Config.Farming.ScanInterval, 0.2, 30, "Farming.ScanInterval")
+bounded(Config.Farming.ScanInterval, 0.02, 30, "Farming.ScanInterval")
 bounded(Config.Farming.MaxTargetDistance, 1, 200, "Farming.MaxTargetDistance")
 bounded(Config.Farming.AutoFarmRetrySeconds, 1, 60, "Farming.AutoFarmRetrySeconds")
 bounded(Config.Crafting.BasicReserve, 0, 1e12, "Crafting.BasicReserve")
@@ -171,7 +171,7 @@ bounded(Config.Timing.ActionDelay, 0.1, 30, "Timing.ActionDelay")
 bounded(Config.Timing.CycleDelay, 0.2, 60, "Timing.CycleDelay")
 assert(Config.Movement.Mode == "MoveTo" or Config.Movement.Mode == "Teleport", "Invalid Movement.Mode")
 assert(Config.Farming.AttackMode == "Remote" or Config.Farming.AttackMode == "Signal", "Invalid Farming.AttackMode")
-assert(Config.Farming.TargetMode == "All" or Config.Farming.TargetMode == "Nearest", "Invalid Farming.TargetMode")
+assert(Config.Farming.TargetMode == "Sweep" or Config.Farming.TargetMode == "All" or Config.Farming.TargetMode == "Nearest", "Invalid Farming.TargetMode")
 assert(Config.Decor.Purchase == false or type(Config.Decor.Purchase) == "function", "Decor.Purchase must be false or a function")
 
 local Players = game:GetService("Players")
@@ -470,6 +470,7 @@ function Controller:GetReport()
         "Status: " .. self.Status,
         "Base: " .. tostring(s.BaseLevel) .. " (" .. tostring(s.LevelSource) .. ")",
         string.format("Targets: %d; attack attempts: %d; own damage confirmations: %d", s.Targets, s.AttackAttempts, s.DamageConfirmations),
+        "Attack dispatch: " .. tostring(s.AttackMode) .. "; target requests/sec: " .. tostring(s.AttackRate) .. "; complete sweeps: " .. tostring(s.SweepPasses or 0),
         "Craft: " .. s.CraftReason,
         "Buyer: " .. tostring(s.BuyerStatus or "none"),
         "Confirmed priority sales: " .. tostring(s.PrioritySales or 0),
@@ -998,7 +999,7 @@ local function machine(plot, name, token)
     closeMenusNow()
 end
 
-local function farmLoop(plot, token)
+local function farmLoop(plot, token, watchers)
     if not Config.Farming.Enabled then return end
     status("Фарм")
     local landing = Base.ZoneLanding(plot)
@@ -1025,51 +1026,79 @@ local function farmLoop(plot, token)
     local deadline, nextScan, targets = os.clock() + Config.Farming.Duration, 0, {}
     local attackInterval = Config.Farming.AttackInterval / Config.Farming.SpeedMultiplier
     local nextAttack, cursor = os.clock(), 0
+    local candidates, changed = {}, false
+    local watchedFolder, nextHierarchyScan, nextMenuClose, nextDisplay = nil, 0, 0, 0
+    local sweepCredit, lastBudgetAt = nil, os.clock()
     recentTargets = {}
+    Controller.Stats.AttackMode = Config.Farming.TargetMode
+    Controller.Stats.AttackRate = 1 / attackInterval
+    local function remember(object)
+        local uid = object:GetAttribute("BreakableUID")
+        if uid and candidates[uid] ~= object then candidates[uid], changed = object, true end
+    end
+    local function watch(folder)
+        for _, connection in ipairs(watchers) do connection:Disconnect() end
+        for i = #watchers, 1, -1 do watchers[i] = nil end
+        watchedFolder = folder
+        if folder and folder.DescendantAdded then
+            watchers[#watchers + 1] = folder.DescendantAdded:Connect(remember)
+        end
+        if folder and folder.DescendantRemoving then
+            watchers[#watchers + 1] = folder.DescendantRemoving:Connect(function(object)
+                local uid = object:GetAttribute("BreakableUID")
+                if uid and candidates[uid] == object then candidates[uid], changed = nil, true end
+            end)
+        end
+    end
     while os.clock() < deadline do
         check(token, plot)
         if priorityOrder(plot) then return end
         local farmerRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
         syncNativeFarm(farmerRoot ~= nil and inZone(farmerRoot.Position, true), token, plot)
-        if os.clock() >= nextScan then
+        local now = os.clock()
+        if now >= nextMenuClose then
             closeMenusNow()
-            targets = {}
-            local candidates = {}
+            nextMenuClose = now + 0.5
+        end
+        if now >= nextScan then
+            -- The game registry catches late UID/record initialization. Folder events
+            -- discover newly spawned objects between registry refreshes.
             for _, className in ipairs({"Normal", "Chest"}) do
                 for uid, target in pairs(Breakables.AllByInstanceAndClass(className)) do candidates[uid] = target end
             end
             local things = workspace:FindFirstChild("__THINGS")
             local folder = things and things:FindFirstChild("Breakables")
-            if folder then
-                for _, object in ipairs(folder:GetDescendants()) do
-                    if object:GetAttribute("BreakableUID") then candidates[object:GetAttribute("BreakableUID")] = object end
-                end
+            if folder ~= watchedFolder then watch(folder); nextHierarchyScan = 0 end
+            if folder and now >= nextHierarchyScan then
+                for _, object in ipairs(folder:GetDescendants()) do remember(object) end
+                nextHierarchyScan = now + math.max(0.5, Config.Farming.ScanInterval)
             end
             for uid, target in pairs(candidates) do
-                local part = partOf(target)
-                local record = BreakableFrontend.Get(uid)
-                local owner = record and record.modifier and record.modifier.Owner or target:GetAttribute("Owner")
-                if part and target:GetAttribute("BreakableUID") == uid and inZone(part.Position)
-                    and record and (type(record.health) ~= "number" or record.health > 0)
-                    and (owner == nil or owner == player.Name or owner == player.UserId) then
-                    targets[#targets + 1] = target
+                if not target.Parent then candidates[uid] = nil end
+            end
+            changed, nextScan = true, now + Config.Farming.ScanInterval
+            for uid, sentAt in pairs(recentTargets) do
+                if now - sentAt > 5 then recentTargets[uid] = nil end
+            end
+        end
+        if changed then
+            targets = {}
+            for uid, target in pairs(candidates) do
+                local part = target.Parent and partOf(target)
+                if part and target:GetAttribute("BreakableUID") == uid and inZone(part.Position) then
+                    targets[#targets + 1] = {Model = target, Part = part, Uid = uid}
                 end
             end
-            Controller.Stats.Targets = #targets
-            for uid, sentAt in pairs(recentTargets) do
-                if os.clock() - sentAt > 5 then recentTargets[uid] = nil end
-            end
-            status(#targets == 0 and "Фарм: в своей зоне цели не найдены" or "Фарм: поиск ближайшей цели")
-            nextScan = os.clock() + Config.Farming.ScanInterval
+            changed = false
         end
         local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
         local closest, distance, eligible = nil, Config.Farming.MaxTargetDistance, {}
         for _, target in ipairs(targets) do
-            local part = target.Parent and partOf(target)
-            local record = part and BreakableFrontend.Get(target:GetAttribute("BreakableUID"))
-            local owner = record and record.modifier and record.modifier.Owner
+            local part = target.Model.Parent and target.Part
+            local record = part and target.Model:GetAttribute("BreakableUID") == target.Uid and BreakableFrontend.Get(target.Uid)
+            local owner = record and record.modifier and record.modifier.Owner or target.Model:GetAttribute("Owner")
             if part and root and record and (type(record.health) ~= "number" or record.health > 0)
-                and (owner == nil or owner == player.Name or owner == player.UserId) then
+                and (owner == nil or owner == player.Name or owner == player.UserId) and inZone(part.Position) then
                 local delta = (part.Position - root.Position).Magnitude
                 if delta <= Config.Farming.MaxTargetDistance then
                     eligible[#eligible + 1] = target
@@ -1077,43 +1106,65 @@ local function farmLoop(plot, token)
                 end
             end
         end
-        -- One global rate budget, distributed fairly across nearby targets.
-        -- Catch-up is bounded; a slow frame cannot create an unbounded request burst.
-        local now = os.clock()
-        local due = math.min(math.floor(Config.Farming.MaxBurst), math.max(0, math.floor((now - nextAttack) / attackInterval) + 1))
-        for _ = 1, due do
+        Controller.Stats.Targets = #eligible
+        local function attack(chosen)
             check(token, plot)
-            local chosen = closest
-            if Config.Farming.TargetMode == "All" and #eligible > 0 then
-                cursor = cursor % #eligible + 1
-                chosen = eligible[cursor]
-            end
-            if not chosen then break end
-            local uid = chosen:GetAttribute("BreakableUID")
-            local record = BreakableFrontend.Get(uid)
-            local owner = record and record.modifier and record.modifier.Owner
+            local uid = chosen.Uid
+            local record = chosen.Model.Parent and chosen.Model:GetAttribute("BreakableUID") == uid and BreakableFrontend.Get(uid)
+            local owner = record and record.modifier and record.modifier.Owner or chosen.Model:GetAttribute("Owner")
             if record and (type(record.health) ~= "number" or record.health > 0)
                 and (owner == nil or owner == player.Name or owner == player.UserId) then
-                check(token, plot)
                 recentTargets[uid] = os.clock()
                 if Config.Farming.AttackMode == "Remote" then
                     Network.UnreliableFire("Breakables_PlayerDealDamage", uid)
-                else Signal.Fire("Shoot_Breakable", chosen) end
+                else Signal.Fire("Shoot_Breakable", chosen.Model) end
                 Controller.Stats.AttackAttempts = Controller.Stats.AttackAttempts + 1
             end
         end
-        if due > 0 then nextAttack = nextAttack + due * attackInterval end
-        if not closest or nextAttack < now - attackInterval * Config.Farming.MaxBurst then nextAttack = now + attackInterval end
-        if not closest and #targets > 0 then
-            status("Фарм: цели есть, но вне дистанции " .. Config.Farming.MaxTargetDistance)
+        now = os.clock()
+        if Config.Farming.TargetMode == "Sweep" then
+            if #eligible > 0 then
+                -- Reserve a complete pass before sending it: every eligible target
+                -- gets a turn in the same resume, without per-target waits/spawns.
+                -- Credit is bounded to one full pass or MaxBurst, whichever is larger.
+                local capacity = math.max(#eligible, math.floor(Config.Farming.MaxBurst))
+                sweepCredit = sweepCredit == nil and #eligible or math.min(capacity, sweepCredit + (now - lastBudgetAt) / attackInterval)
+                local rounds = math.min(math.floor(sweepCredit / #eligible), math.max(1, math.floor(Config.Farming.MaxBurst / #eligible)))
+                for _ = 1, rounds do
+                    sweepCredit = sweepCredit - #eligible
+                    for _, target in ipairs(eligible) do attack(target) end
+                    Controller.Stats.SweepPasses = (Controller.Stats.SweepPasses or 0) + 1
+                end
+            else sweepCredit = nil end
+            lastBudgetAt = now
+        else
+            -- Legacy modes preserve their shared budget and round-robin behavior.
+            local due = math.min(math.floor(Config.Farming.MaxBurst), math.max(0, math.floor((now - nextAttack) / attackInterval) + 1))
+            for _ = 1, due do
+                local chosen = closest
+                if Config.Farming.TargetMode == "All" and #eligible > 0 then
+                    cursor = cursor % #eligible + 1
+                    chosen = eligible[cursor]
+                end
+                if not chosen then break end
+                attack(chosen)
+            end
+            if due > 0 then nextAttack = nextAttack + due * attackInterval end
+            if not closest or nextAttack < now - attackInterval * Config.Farming.MaxBurst then nextAttack = now + attackInterval end
         end
-        refreshDetails()
+        -- Dashboard reads currencies/save data; keep it out of the attack cadence.
+        if now >= nextDisplay then
+            status(#eligible > 0 and ("Фарм: живых целей " .. #eligible) or "Фарм: нет доступных целей в своей зоне")
+            nextDisplay = now + 0.25
+        end
         pause(math.min(0.05, attackInterval), token, plot)
     end
     closeMenusNow()
 end
 local function farm(plot, token)
-    local ok, why = pcall(farmLoop, plot, token)
+    local watchers = {}
+    local ok, why = pcall(farmLoop, plot, token, watchers)
+    for _, connection in ipairs(watchers) do connection:Disconnect() end
     farmArrival = false
     if not ok then error(why, 0) end
 end

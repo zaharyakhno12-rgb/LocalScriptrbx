@@ -1,16 +1,16 @@
--- LocalScriptrbx v0.1.8: change these settings before running.
+-- LocalScriptrbx v0.1.9: change these settings before running.
 getgenv().Config = {
     Enabled = false, -- true: start immediately; false: use the UI button
     Farming = {
         Enabled = true,
         AttackMode = "Remote", -- "Remote": known damage remote; "Signal": game input handler
-        TargetMode = "All", -- "All": round-robin; "Nearest": one nearest target
-        SpeedMultiplier = 20, -- total client rate: twice v0.1.3, not damage
-        MaxBurst = 16, -- bounded catch-up after slow frames
+        TargetMode = "Sweep", -- "Sweep": every live target per pass; "All": round-robin; "Nearest": closest
+        SpeedMultiplier = 20, -- total request budget = SpeedMultiplier / AttackInterval
+        MaxBurst = 16, -- catch-up cap; Sweep always allows one complete pass if it has enough credit
         Duration = 60, -- seconds in the farming area
-        AttackInterval = 0.125, -- base rate 8/sec; with multiplier20: target total160/sec
-        ScanInterval = 0.5,
-        MaxTargetDistance = 35,
+        AttackInterval = 0.05, -- with multiplier20: target total400/sec across all targets
+        ScanInterval = 0.05, -- registry refresh; folder events also discover new objects
+        MaxTargetDistance = 200, -- own farm zone only; reduce if needed
         AutoFarm = true, -- enable native Auto Farm in the farm zone once, then leave it on for pets (including Stop)
         AutoFarmRetrySeconds = 5, -- bounded retry if the game's Enable is declined
     },
@@ -74,13 +74,13 @@ getgenv().Config = {
 
 -- This URL is usable without a token only if the repository is public.
 -- For a private repository use the standalone.luau file instead.
-local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.8&t=" .. tostring(os.time())
+local url = "https://raw.githubusercontent.com/zaharyakhno12-rgb/LocalScriptrbx/main/main.luau?v=0.1.9&t=" .. tostring(os.time())
 local ok, source = pcall(function() return game:HttpGet(url) end)
 assert(ok and type(source) == "string" and source:find("-- LocalScriptrbx", 1, true),
     "Could not load main.luau. For a private repo use standalone.luau. " .. tostring(ok and "Unexpected response" or source))
 local major, minor, patch = source:match('local VERSION = "(%d+)%.(%d+)%.(%d+)"')
 local sourceVersion = major and tonumber(major) * 1000000 + tonumber(minor) * 1000 + tonumber(patch)
-assert(sourceVersion and sourceVersion >= 1008, "An old main.luau was returned. Reload the latest loader or use standalone.luau.")
+assert(sourceVersion and sourceVersion >= 1009, "An old main.luau was returned. Reload the latest loader or use standalone.luau.")
 local run, compileError = loadstring(source)
 assert(run, compileError)
 return run()

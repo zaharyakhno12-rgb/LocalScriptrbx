@@ -1,4 +1,6 @@
-v0.1.8: 86 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
+v0.1.9: 101 controller scenarios passed in Lua 5.4 via lupa 2.8 with mocked Roblox APIs.
 Syntax accepted for main, loader and standalone using the Lua-compatible subset.
-Not a Roblox/Luau engine integration or visual rendering test. Live gameplay verification is pending.
-Auto Farm policy corrected to the user clarification: enable once inside the farm zone and retain it across completion, zone exit, buyer visits, Stop and Destroy. No redundant enable across cycles; no Disable API required. Pending enable completes without a shutdown call and sale-lock restoration still waits for Pending. Earlier mandatory-shutdown tests were replaced with persistence assertions. Recall and upgrade regression coverage retained.
+New coverage: forty-target same-resume sweeps, global400/sec credit budget, 60Hz scheduling, bounded catch-up after a stall, dead/foreign/out-of-zone exclusion, folder events, late frontend records, mid-sweep Stop, listener cleanup, removals and Signal model arguments.
+Legacy round-robin, crafting, sale locks, recall, upgrades, buyers, UI and persistent native Auto Farm regression scenarios pass.
+The initial sweep may send one request per eligible target before the sustained rate budget. MaxBurst does not split a full Sweep pass. No unbounded catch-up queue.
+These are mocked tests, not Roblox/Luau engine integration, network throughput or gameplay measurements. Live verification of v0.1.9 remains pending.
